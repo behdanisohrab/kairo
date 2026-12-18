@@ -20,6 +20,7 @@ host_backend: ""
 admin_url: https://dns.example.com/
 doh_url: https://dns.example.com/dns-query
 vps_ip: 1.2.3.4
+vps_ipv6: ""
 api_key: REPLACE_WITH_A_STRONG_SECRET
 admin_password: ""
 web_dir: ./web/dist
@@ -48,6 +49,14 @@ tls:
 data_dir: data
 ttl: 300
 proxy_protocol: false
+sni:
+  enable_fragmentation: true
+  fragment_size: 2
+  fragment_delay_ms: 5
+dns:
+  fastest_racing: true
+  serve_stale: true
+dns_forwards: []
 rate:
   dns: 200
   dns_burst: 400
@@ -69,6 +78,10 @@ the API for it. A connection for any other name is handled by the tunnel.
 The `vps_ip` value is the public IPv4 address of this server. It is the address
 returned as the A record for restricted domains, and it is what clients end up
 connecting to for those domains. It must be a valid IP address.
+
+The optional `vps_ipv6` value is the public IPv6 address of this server. When
+set, restricted domains also answer AAAA queries with it; when empty, AAAA
+answers for restricted domains are silenced so clients stay on the tunnel.
 
 The `api_key` value is the shared secret that guards every `/api/*` request
 when no user session exists. Choose a long random string and keep it out of
@@ -247,3 +260,34 @@ docker run --rm -v "$PWD/configs:/configs" ghcr.io/behdanisohrab/kairo:latest mi
 ```
 
 `migrate` only adds what is missing, never overwrites a value you set.
+
+
+## SNI fragmentation and DNS reliability
+
+The `sni` section controls TLS ClientHello fragmentation on the SNI proxy. When
+`enable_fragmentation` is true, the first TLS record is split into chunks of
+`fragment_size` bytes with `fragment_delay_ms` between them, which helps evade
+DPI inspection of the SNI field. These can also be changed live from
+`/admin/settings`.
+
+The `dns` section controls upstream resolution behavior:
+
+| Key | Default | Purpose |
+| --- | --- | --- |
+| `dns.fastest_racing` | `true` | Query all upstreams concurrently and use the fastest valid answer. |
+| `dns.serve_stale` | `true` | Answer from expired cache entries (RFC 8767) when all upstreams fail. |
+
+The in-memory DNS cache can be flushed at runtime via
+`POST /api/settings/flush-cache` or the settings panel.
+
+The optional `dns_forwards` list routes queries for specific domain suffixes to
+custom nameservers, e.g.:
+
+```yaml
+dns_forwards:
+  - pattern: internal.example
+    nameservers: ["10.0.0.53:53"]
+    description: Local resolver
+```
+
+Rules can also be added and removed from the Domains page under the DNS tab.

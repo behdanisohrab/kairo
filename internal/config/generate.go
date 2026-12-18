@@ -85,6 +85,15 @@ func defaultConfigYAML(apiKey string) []byte {
 			APIBurst: 40,
 		},
 		IPSource: IPSource{DomainsFile: "domain.txt", Interval: 300},
+		SNI: SNIConfig{
+			EnableFragmentation: true,
+			FragmentSize:        2,
+			FragmentDelayMs:     5,
+		},
+		DNS: DNSConfig{
+			FastestRacing: true,
+			ServeStale:    true,
+		},
 	}
 	b, _ := yaml.Marshal(cfg)
 	return b

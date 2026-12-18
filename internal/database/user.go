@@ -30,9 +30,9 @@ func CheckPassword(hash, password string) bool {
 func (db *DB) GetUserByUsername(username string) (*User, error) {
 	u := &User{}
 	err := db.conn.QueryRow(
-		`SELECT id, username, password_hash, api_key, role, rate_limit, ip_limit, created_at, last_login
+		`SELECT id, username, password_hash, api_key, role, rate_limit, ip_limit, data_limit, created_at, last_login
 		 FROM users WHERE username = ?`, username,
-	).Scan(&u.ID, &u.Username, &u.PasswordHash, &u.APIKey, &u.Role, &u.RateLimit, &u.IpLimit, &u.CreatedAt, &u.LastLogin)
+	).Scan(&u.ID, &u.Username, &u.PasswordHash, &u.APIKey, &u.Role, &u.RateLimit, &u.IpLimit, &u.DataLimit, &u.CreatedAt, &u.LastLogin)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -45,9 +45,9 @@ func (db *DB) GetUserByUsername(username string) (*User, error) {
 func (db *DB) GetUserByID(id int) (*User, error) {
 	u := &User{}
 	err := db.conn.QueryRow(
-		`SELECT id, username, password_hash, api_key, role, rate_limit, ip_limit, created_at, last_login
+		`SELECT id, username, password_hash, api_key, role, rate_limit, ip_limit, data_limit, created_at, last_login
 		 FROM users WHERE id = ?`, id,
-	).Scan(&u.ID, &u.Username, &u.PasswordHash, &u.APIKey, &u.Role, &u.RateLimit, &u.IpLimit, &u.CreatedAt, &u.LastLogin)
+	).Scan(&u.ID, &u.Username, &u.PasswordHash, &u.APIKey, &u.Role, &u.RateLimit, &u.IpLimit, &u.DataLimit, &u.CreatedAt, &u.LastLogin)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -60,9 +60,9 @@ func (db *DB) GetUserByID(id int) (*User, error) {
 func (db *DB) GetUserByAPIKey(apiKey string) (*User, error) {
 	u := &User{}
 	err := db.conn.QueryRow(
-		`SELECT id, username, password_hash, api_key, role, rate_limit, ip_limit, created_at, last_login
+		`SELECT id, username, password_hash, api_key, role, rate_limit, ip_limit, data_limit, created_at, last_login
 		 FROM users WHERE api_key = ?`, apiKey,
-	).Scan(&u.ID, &u.Username, &u.PasswordHash, &u.APIKey, &u.Role, &u.RateLimit, &u.IpLimit, &u.CreatedAt, &u.LastLogin)
+	).Scan(&u.ID, &u.Username, &u.PasswordHash, &u.APIKey, &u.Role, &u.RateLimit, &u.IpLimit, &u.DataLimit, &u.CreatedAt, &u.LastLogin)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -106,9 +106,6 @@ func (db *DB) CreateUserWithRateLimitAndIpLimit(username, password, role string,
 	if ipLimit > 100 {
 		ipLimit = 100
 	}
-	if ipLimit == 0 && rateLimit == 0 {
-		// allow 0 for both unlimited, keep as 0
-	}
 
 	result, err := db.conn.Exec(
 		`INSERT INTO users (username, password_hash, api_key, role, rate_limit, ip_limit) VALUES (?, ?, ?, ?, ?, ?)`,
@@ -147,8 +144,10 @@ func (db *DB) UpdateUserAPIKey(userID int) (string, error) {
 }
 
 func (db *DB) UpdateUserLastLogin(userID int) error {
-	now := time.Now()
-	_, err := db.conn.Exec(`UPDATE users SET last_login = ? WHERE id = ?`, now, userID)
+	// Store as the canonical SQLite datetime string: passing a time.Time
+	// directly makes the driver persist Go's String() format, which later
+	// fails to scan back into time.Time.
+	_, err := db.conn.Exec(`UPDATE users SET last_login = ? WHERE id = ?`, time.Now().UTC().Format(dbTimeFormat), userID)
 	return err
 }
 
@@ -178,6 +177,14 @@ func (db *DB) DeleteUserAtomic(id int) error {
 	return tx.Commit()
 }
 
+func (db *DB) UpdateUserDataLimit(userID int, dataLimit int64) error {
+	if dataLimit < 0 {
+		dataLimit = 0
+	}
+	_, err := db.conn.Exec(`UPDATE users SET data_limit = ? WHERE id = ?`, dataLimit, userID)
+	return err
+}
+
 func (db *DB) UpdateUserIpLimit(userID, ipLimit int) error {
 	if ipLimit < 0 {
 		ipLimit = 0
@@ -189,9 +196,69 @@ func (db *DB) UpdateUserIpLimit(userID, ipLimit int) error {
 	return err
 }
 
+// UpdateUserCredentials renames a user and optionally resets its password.
+// A blank password leaves the current hash untouched.
+func (db *DB) UpdateUserCredentials(userID int, username, password string) error {
+	u, err := db.GetUserByID(userID)
+	if err != nil {
+		return err
+	}
+	if u == nil {
+		return fmt.Errorf("user not found")
+	}
+
+	// Validate new username is unique (case-insensitive) if it differs.
+	if username != "" && username != u.Username {
+		var existing int
+		err := db.conn.QueryRow(
+			`SELECT id FROM users WHERE username = ? COLLATE NOCASE AND id != ?`,
+			username, userID,
+		).Scan(&existing)
+		if err == nil {
+			return fmt.Errorf("username already taken")
+		}
+		if err != sql.ErrNoRows {
+			return fmt.Errorf("check username: %w", err)
+		}
+	}
+
+	if password != "" {
+		hash, err := HashPassword(password)
+		if err != nil {
+			return fmt.Errorf("hash password: %w", err)
+		}
+		if username != "" && username != u.Username {
+			if _, err := db.conn.Exec(
+				`UPDATE users SET username = ?, password_hash = ? WHERE id = ?`,
+				username, hash, userID,
+			); err != nil {
+				return fmt.Errorf("update credentials: %w", err)
+			}
+			return nil
+		}
+		if _, err := db.conn.Exec(
+			`UPDATE users SET password_hash = ? WHERE id = ?`,
+			hash, userID,
+		); err != nil {
+			return fmt.Errorf("update password: %w", err)
+		}
+		return nil
+	}
+
+	if username != "" && username != u.Username {
+		if _, err := db.conn.Exec(
+			`UPDATE users SET username = ? WHERE id = ?`,
+			username, userID,
+		); err != nil {
+			return fmt.Errorf("update username: %w", err)
+		}
+	}
+	return nil
+}
+
 func (db *DB) ListUsers() ([]User, error) {
 	rows, err := db.conn.Query(
-		`SELECT id, username, password_hash, api_key, role, rate_limit, ip_limit, created_at, last_login
+		`SELECT id, username, password_hash, api_key, role, rate_limit, ip_limit, data_limit, created_at, last_login
 		 FROM users ORDER BY id`,
 	)
 	if err != nil {
@@ -202,7 +269,7 @@ func (db *DB) ListUsers() ([]User, error) {
 	var users []User
 	for rows.Next() {
 		var u User
-		if err := rows.Scan(&u.ID, &u.Username, &u.PasswordHash, &u.APIKey, &u.Role, &u.RateLimit, &u.IpLimit, &u.CreatedAt, &u.LastLogin); err != nil {
+		if err := rows.Scan(&u.ID, &u.Username, &u.PasswordHash, &u.APIKey, &u.Role, &u.RateLimit, &u.IpLimit, &u.DataLimit, &u.CreatedAt, &u.LastLogin); err != nil {
 			return nil, fmt.Errorf("scan user: %w", err)
 		}
 		users = append(users, u)

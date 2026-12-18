@@ -21,15 +21,15 @@ function CopyBtn({ text }: { text: string }) {
 
 function Code({ title, children }: { title?: string; children: string }) {
   return (
-    <div className="overflow-hidden rounded-xl border bg-[var(--color-surface)]">
+    <div className="min-w-0 max-w-full overflow-hidden rounded-xl border bg-[var(--color-surface)]">
       {title && (
-        <div className="flex items-center justify-between border-b bg-[var(--color-raised)] px-2.5 sm:px-3.5 py-2">
-          <span className="mono text-[10px] sm:text-[11px] font-semibold tracking-wide text-[var(--color-ink-4)] uppercase">{title}</span>
+        <div className="flex items-center justify-between gap-2 border-b bg-[var(--color-raised)] px-2.5 py-2 sm:px-3.5">
+          <span className="mono min-w-0 truncate text-[10px] font-semibold uppercase tracking-wide text-[var(--color-ink-4)] sm:text-[11px]">{title}</span>
           <CopyBtn text={children} />
         </div>
       )}
-      <pre className="m-0 overflow-x-auto bg-[var(--color-surface)] p-2.5 sm:p-3.5 font-mono text-[11px] sm:text-xs leading-5 sm:leading-6 text-[var(--color-ink-2)]">
-        <code className="break-all sm:break-normal">{children}</code>
+      <pre className="m-0 max-w-full overflow-x-auto whitespace-pre-wrap break-all bg-[var(--color-surface)] p-2.5 font-mono text-[11px] leading-5 text-[var(--color-ink-2)] sm:p-3.5 sm:text-xs sm:leading-6">
+        <code className="break-all">{children}</code>
       </pre>
     </div>
   )
@@ -168,22 +168,22 @@ export default function Guide() {
   const currentSteps = steps[platform][lang as 'en' | 'fa'] || steps[platform].en
 
   return (
-    <div className="mx-auto max-w-[760px] space-y-4 sm:space-y-6">
+    <div className="min-w-0 space-y-4 sm:space-y-6">
       <div>
         <h1 className="text-[20px] sm:text-[22px] font-semibold tracking-[-0.02em] flex items-center gap-2"><FiGlobe size={18} className="sm:w-5 sm:h-5" /> {t('guide.title')}</h1>
         <p className="mt-1 text-sm text-[var(--color-ink-3)]">{t('guide.desc')}</p>
       </div>
 
       <div className="grid gap-3 sm:grid-cols-2">
-        <div className="card p-3 sm:p-4">
+        <div className="card min-w-0 p-3 sm:p-4">
           <div className="text-xs font-semibold uppercase tracking-wide text-[var(--color-ink-4)] flex items-center gap-1"><FiCommand size={12} /> {t('guide.yourKey')}</div>
           <div className="mt-2 flex items-center gap-2 rounded-xl border bg-[var(--color-raised)] p-2">
-            <code className="mono flex-1 break-all text-xs">{key}</code>
+            <code className="mono min-w-0 flex-1 break-all text-xs">{key}</code>
             <CopyBtn text={key} />
           </div>
           <p className="help">{t('guide.keyDesc')}</p>
         </div>
-        <div className="card p-3 sm:p-4">
+        <div className="card min-w-0 p-3 sm:p-4">
           <div className="text-xs font-semibold uppercase tracking-wide text-[var(--color-ink-4)] flex items-center gap-1"><FiServer size={12} /> {t('guide.dohEndpoint')}</div>
           <div className="mt-2"><Code title="DoH URL">{dohUrl}</Code></div>
           <div className="mt-3"><Code title={t('guide.plainDns')}>{displayVpsIp}</Code></div>
@@ -201,7 +201,7 @@ export default function Guide() {
         </div>
       </div>
 
-      <div className="card p-3 sm:p-4">
+      <div className="card min-w-0 p-3 sm:p-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <h2 className="text-sm font-semibold flex items-center gap-1.5"><FiMonitor size={14} /> {t('guide.platformSetup')}</h2>
           <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder={t('guide.filter')} className="input h-8 w-28 sm:w-32 py-1 text-xs" />
@@ -218,21 +218,21 @@ export default function Guide() {
         </div>
       </div>
 
-      <div className="grid gap-3 sm:gap-4">
-        <div className="card p-3 sm:p-5">
+      <div className="grid min-w-0 gap-3 sm:gap-4">
+        <div className="card min-w-0 p-3 sm:p-5">
           <h3 className="text-sm font-semibold flex items-center gap-1.5"><FiCommand size={14} /> {t('guide.curlTitle')}</h3>
           <p className="mt-1 text-xs text-[var(--color-ink-3)]">{t('guide.curlDesc')}</p>
           <div className="mt-3"><Code title="curl">{`curl -H "Content-Type: application/dns-message" \\\n     -H "Authorization: Bearer ${key}" \\\n     --data-binary @query.bin \\\n     ${dohUrl}`}</Code></div>
         </div>
-        <div className="card p-3 sm:p-5">
+        <div className="card min-w-0 p-3 sm:p-5">
           <h3 className="text-sm font-semibold flex items-center gap-1.5"><FiTablet size={14} /> {t('guide.trackingTitle')}</h3>
           <p className="mt-1 text-xs leading-5 text-[var(--color-ink-3)]">{t('guide.trackingDesc')}</p>
           <div className="mt-3"><Code title="API">{`curl -H "Authorization: Bearer ${key}" "${origin}/api/me/traffic?range=7d"`}</Code></div>
         </div>
         {user?.role === 'admin' && (
-          <div className="card p-0 overflow-hidden">
+          <div className="card min-w-0 overflow-hidden p-0">
             <div className="px-3 sm:px-5 py-3 border-b"><h3 className="text-sm font-semibold flex items-center gap-1.5"><FiServer size={14} /> {t('guide.adminRef')}</h3><p className="text-xs text-[var(--color-ink-3)]">{t('guide.adminDesc')}</p></div>
-            <div className="table-wrap"><table className="table"><thead><tr><th>Method</th><th>Endpoint</th><th>Description</th></tr></thead><tbody>{[ ['GET','/api/users','List all users'], ['POST','/api/users','Create user'], ['DELETE','/api/users/:id','Delete user'], ['POST','/api/users/:id/api-key/regenerate','Regen key'], ['POST','/api/me/api-key/regenerate','Regen own'], ['GET','/api/allow','List allowlist union'], ['POST','/api/allow?ip=','Add IP to caller account'], ['DELETE','/api/allow?ip=','Remove IP from caller account'], ['GET','/api/restricted','Tunnelled domains'], ['POST','/api/restricted?domain=','Restrict domain'], ['GET','/api/direct','Direct-mode domains'], ['POST','/api/direct?domain=','Mark domain direct'], ['GET','/api/traffic?range=24h','Traffic analytics'] ].map(([m,ep,desc]) => <tr key={ep}><td><span className="mono text-[11px] font-bold" style={{ color: m==='GET'?'var(--color-emerald)':m==='POST'?'var(--color-brand)':'var(--color-rose)' }}>{m}</span></td><td className="mono text-xs">{ep}</td><td className="text-xs text-[var(--color-ink-3)]">{desc}</td></tr>)}</tbody></table></div>
+            <div className="table-wrap"><table className="table w-full"><thead><tr><th>Method</th><th>Endpoint</th><th>Description</th></tr></thead><tbody>{[ ['GET','/api/users','List all users'], ['POST','/api/users','Create user'], ['DELETE','/api/users/:id','Delete user'], ['POST','/api/users/:id/api-key/regenerate','Regen key'], ['POST','/api/me/api-key/regenerate','Regen own'], ['GET','/api/allow','List allowlist union'], ['POST','/api/allow?ip=','Add IP to caller account'], ['DELETE','/api/allow?ip=','Remove IP from caller account'], ['GET','/api/restricted','Tunnelled domains'], ['POST','/api/restricted?domain=','Restrict domain'], ['GET','/api/direct','Direct-mode domains'], ['POST','/api/direct?domain=','Mark domain direct'], ['GET','/api/traffic?range=24h','Traffic analytics'] ].map(([m,ep,desc]) => <tr key={ep}><td><span className="mono text-[11px] font-bold" style={{ color: m==='GET'?'var(--color-emerald)':m==='POST'?'var(--color-brand)':'var(--color-rose)' }}>{m}</span></td><td className="mono text-xs">{ep}</td><td className="text-xs text-[var(--color-ink-3)]">{desc}</td></tr>)}</tbody></table></div>
           </div>
         )}
       </div>

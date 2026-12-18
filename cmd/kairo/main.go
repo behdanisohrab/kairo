@@ -32,6 +32,8 @@ import (
 // subcommands and their options, click-style.
 type CLI struct {
 	Run      RunCmd      `cmd:"" help:"Run the Kairo server (DNS, DoH/DoT, SNI router)."`
+	Backup   BackupCmd   `cmd:"" help:"Create an encrypted .kbk backup of users, IPs, domains, logs and config."`
+	Restore  RestoreCmd  `cmd:"" help:"Restore an encrypted .kbk backup created by 'kairo backup' or the panel."`
 	Generate GenerateCmd `cmd:"" help:"Write a ready-to-edit config tree."`
 	Migrate  MigrateCmd  `cmd:"" help:"Bring an existing config up to the current schema."`
 	GenIPs   GenIPsCmd   `cmd:"" help:"Resolve the ip_source domains file into the allowlist and exit."`
@@ -56,6 +58,11 @@ func main() {
 		slog.Error("fatal", "error", err)
 		os.Exit(1)
 	}
+}
+
+// openDB opens <dataDir>/kairo.db and applies pending schema migrations.
+func openDB(dataDir string) (*database.DB, error) {
+	return database.Open(filepath.Join(dataDir, "kairo.db"))
 }
 
 // seedAllowlistCache loads the durable allowlist (the union of all users'
@@ -91,8 +98,7 @@ func (r *RunCmd) Run() error {
 	}
 
 	// Initialize database
-	dbPath := filepath.Join(cfg.DataDir, "kairo.db")
-	db, err := database.Open(dbPath)
+	db, err := openDB(cfg.DataDir)
 	if err != nil {
 		return fmt.Errorf("open database: %w", err)
 	}
@@ -148,6 +154,7 @@ func (r *RunCmd) Run() error {
 
 	m := metrics.New(st.AllowedCount, st.RestrictedCount)
 	srv := server.New(cfg, st, version.Version, m, getCert)
+	srv.SetCfgPath(r.Config)
 	srv.SetDB(db)
 	handler := srv.BuildHandler()
 
@@ -209,8 +216,7 @@ func (g *GenIPsCmd) Run() error {
 	if err != nil {
 		return err
 	}
-	dbPath := filepath.Join(cfg.DataDir, "kairo.db")
-	db, err := database.Open(dbPath)
+	db, err := openDB(cfg.DataDir)
 	if err != nil {
 		return fmt.Errorf("open database: %w", err)
 	}
@@ -254,7 +260,23 @@ func (m *MigrateCmd) Run() error {
 	if path == "" {
 		path = "config.yaml"
 	}
-	return config.Migrate(path)
+	if err := config.Migrate(path); err != nil {
+		return err
+	}
+	cfg, err := config.Load(path)
+	if err == nil {
+		db, err := openDB(cfg.DataDir)
+		if err != nil {
+			return fmt.Errorf("open database: %w", err)
+		}
+		defer db.Close()
+		applied, err := db.AppliedMigrations()
+		if err != nil {
+			return fmt.Errorf("get applied migrations: %w", err)
+		}
+		fmt.Printf("migrate: database schema is up to date (%d migrations recorded in schema_migrations)\n", len(applied))
+	}
+	return nil
 }
 
 type VersionCmd struct{}

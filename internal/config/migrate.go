@@ -77,7 +77,7 @@ func migrationDefaults() (map[string]interface{}, error) {
 	if err := yaml.Unmarshal(b, &m); err != nil {
 		return nil, fmt.Errorf("parse defaults: %w", err)
 	}
-	for _, k := range []string{"host", "host_backend", "vps_ip", "api_key", "policy", "ip_source"} {
+	for _, k := range []string{"host", "host_backend", "vps_ip", "vps_ipv6", "api_key", "policy", "ip_source"} {
 		delete(m, k)
 	}
 	return m, nil

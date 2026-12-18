@@ -283,3 +283,96 @@ func TestGenerateIPsPersistsViaHook(t *testing.T) {
 		t.Errorf("second run: added = %d, persisted = %v, want 0 and none", added, persisted)
 	}
 }
+
+func TestResolveTunnelAddr(t *testing.T) {
+	s := newTestState(t)
+	s.vpsIP = net.ParseIP("84.245.19.105")
+
+	s.Resolver = func(domain string) []net.IP {
+		if domain == "github.com" {
+			// Returns VPS IP, loopback, and real GitHub IP
+			return []net.IP{
+				net.ParseIP("127.0.0.1"),
+				net.ParseIP("84.245.19.105"),
+				net.ParseIP("140.82.121.3"),
+			}
+		}
+		if domain == "ipv6only.com" {
+			return []net.IP{
+				net.ParseIP("2606:4700:4700::1111"),
+			}
+		}
+		return nil
+	}
+
+	// github.com should skip loopback and vpsIP, returning the real IPv4
+	addr := s.ResolveTunnelAddr("github.com")
+	if addr != "140.82.121.3:443" {
+		t.Errorf("ResolveTunnelAddr(github.com) = %q, want %q", addr, "140.82.121.3:443")
+	}
+
+	// ipv6only.com should return IPv6
+	addr6 := s.ResolveTunnelAddr("ipv6only.com")
+	if addr6 != "[2606:4700:4700::1111]:443" {
+		t.Errorf("ResolveTunnelAddr(ipv6only.com) = %q, want %q", addr6, "[2606:4700:4700::1111]:443")
+	}
+
+	// Unresolvable domain falls back to host:443
+	addrUnresolved := s.ResolveTunnelAddr("nonexistent.local")
+	if addrUnresolved != "nonexistent.local:443" {
+		t.Errorf("ResolveTunnelAddr(nonexistent.local) = %q, want %q", addrUnresolved, "nonexistent.local:443")
+	}
+}
+
+func TestBatchDomainMethods(t *testing.T) {
+	s := newTestState(t)
+
+	// Add batch restricted
+	added, err := s.AddRestrictedBatch([]string{"github.com", "api.github.com", "raw.githubusercontent.com"})
+	if err != nil {
+		t.Fatalf("AddRestrictedBatch: %v", err)
+	}
+	if added != 3 {
+		t.Errorf("added = %d, want 3", added)
+	}
+	if s.RestrictedCount() != 3 {
+		t.Errorf("RestrictedCount = %d, want 3", s.RestrictedCount())
+	}
+
+	// Remove batch restricted
+	removed, err := s.RemoveRestrictedBatch([]string{"api.github.com", "unknown.com"})
+	if err != nil {
+		t.Fatalf("RemoveRestrictedBatch: %v", err)
+	}
+	if removed != 1 {
+		t.Errorf("removed = %d, want 1", removed)
+	}
+	if s.RestrictedCount() != 2 {
+		t.Errorf("RestrictedCount = %d, want 2", s.RestrictedCount())
+	}
+
+	// Add batch direct
+	addedDir, err := s.AddDirectBatch([]string{"cdn.github.com", "assets.github.com"})
+	if err != nil {
+		t.Fatalf("AddDirectBatch: %v", err)
+	}
+	if addedDir != 2 {
+		t.Errorf("addedDir = %d, want 2", addedDir)
+	}
+	if s.DirectCount() != 2 {
+		t.Errorf("DirectCount = %d, want 2", s.DirectCount())
+	}
+
+	// Remove batch direct
+	removedDir, err := s.RemoveDirectBatch([]string{"cdn.github.com"})
+	if err != nil {
+		t.Fatalf("RemoveDirectBatch: %v", err)
+	}
+	if removedDir != 1 {
+		t.Errorf("removedDir = %d, want 1", removedDir)
+	}
+	if s.DirectCount() != 1 {
+		t.Errorf("DirectCount = %d, want 1", s.DirectCount())
+	}
+}
+

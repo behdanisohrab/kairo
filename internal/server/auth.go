@@ -11,6 +11,7 @@ import (
 
 func (s *Server) SetDB(db *database.DB) {
 	s.db = db
+	_ = s.ReloadDNSForwardRules()
 }
 
 // isSecureRequest decides whether to set Secure on cookies.
@@ -132,6 +133,11 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	clientIP := ""
+	if ip := s.clientIP(r); ip != nil {
+		clientIP = ip.String()
+	}
+
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"ok": true,
 		"user": map[string]interface{}{
@@ -140,6 +146,9 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 			"role":       user.Role,
 			"api_key":    user.APIKey,
 			"rate_limit": user.RateLimit,
+			"ip_limit":   user.IpLimit,
+			"data_limit": user.DataLimit,
 		},
+		"client_ip": clientIP,
 	})
 }

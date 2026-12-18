@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"kairo/internal/config"
@@ -98,7 +99,7 @@ func handleConn(cfg *config.Config, st *state.State, m *metrics.Metrics, clientC
 		if tlsConfig != nil {
 			serveTLS(cfg, clientConn, reader, peeked, handler, tlsConfig)
 		} else if cfg.HostBackend != "" {
-			tunnel(clientConn, reader, peeked, cfg.HostBackend)
+			tunnel(clientConn, reader, peeked, cfg.HostBackend, cfg)
 		} else {
 			slog.Warn("no handler for host SNI", "sni", sniName)
 		}
@@ -106,10 +107,10 @@ func handleConn(cfg *config.Config, st *state.State, m *metrics.Metrics, clientC
 	}
 
 	// Everything else is a split-routed destination, and the allowlist gate
-	// applies again here. Trusting only the DNS answer would be naive.
-	// The in-memory cache answers first; the database (per-user allowlist
-	// union) is consulted on a cache miss so panel-added IPs work instantly.
-	if !st.IsAllowedIP(peerIP) {
+	// Always allow loopback and server's own VPS IP
+	if peerIP != nil && (peerIP.IsLoopback() || (cfg.VPSIP != "" && peerIP.String() == cfg.VPSIP) || (cfg.VPSIPv6 != "" && peerIP.String() == cfg.VPSIPv6)) {
+		// allowed
+	} else if !st.IsAllowedIP(peerIP) {
 		allowed := false
 		if db != nil && peerIP != nil {
 			allowed, _ = db.IsIPAllowlistedAny(peerIP.String())
@@ -122,16 +123,27 @@ func handleConn(cfg *config.Config, st *state.State, m *metrics.Metrics, clientC
 	}
 
 	recordSNI(m, "tunneled")
-	tunnel(clientConn, reader, peeked, st.TunnelAddr(sniName))
 
-	// Log the tunnelled connection, attributing it to the account that
-	// allowlisted the source IP (best-effort, non-blocking).
-	if db != nil && peerIP != nil {
-		var uid *int
+	// Resolve the owning account and enforce its data quota before tunneling.
+	var uid *int
+	if db != nil && peerIP != nil && !peerIP.IsLoopback() {
 		if id, ok, _ := db.GetUserIDByAllowedIP(peerIP.String()); ok {
 			uid = &id
+			usage, limit, err := db.UserUsageAndLimit(id)
+			if err == nil && limit > 0 && usage >= limit {
+				recordSNI(m, "data_limited")
+				slog.Info("SNI connection rejected: data limit exceeded", "peer", peerIP, "sni", sniName, "user_id", id, "usage", usage, "limit", limit)
+				return
+			}
 		}
-		_ = db.LogConnection(peerIP.String(), uid, sniName)
+	}
+
+	upBytes, downBytes := tunnel(clientConn, reader, peeked, st.TunnelAddr(sniName), cfg)
+
+	// Log the tunnelled connection with byte usage, attributing it to the account that
+	// allowlisted the source IP (best-effort, non-blocking).
+	if db != nil && peerIP != nil && !peerIP.IsLoopback() {
+		_ = db.LogConnection(peerIP.String(), uid, sniName, upBytes, downBytes)
 	}
 }
 
@@ -178,38 +190,157 @@ func readProxyHeader(r *bufio.Reader) (net.IP, error) {
 	return ip, nil
 }
 
+const (
+	maxFragments      = 64
+	maxFragmentBudget = 2 * time.Second
+)
+
+// sendFragmented writes data in chunks with a micro-delay to bypass DPI SNI inspection.
+func sendFragmented(w io.Writer, data []byte, chunkSize int, delayMs int) error {
+	total := len(data)
+	if chunkSize <= 0 || chunkSize >= total {
+		_, err := w.Write(data)
+		return err
+	}
+
+	if n := (total + chunkSize - 1) / chunkSize; n > maxFragments {
+		chunkSize = (total + maxFragments - 1) / maxFragments
+	}
+	fragments := (total + chunkSize - 1) / chunkSize
+
+	delay := time.Duration(delayMs) * time.Millisecond
+	if delay < 0 {
+		delay = 0
+	}
+	if gaps := time.Duration(fragments - 1); gaps > 0 && delay*gaps > maxFragmentBudget {
+		delay = maxFragmentBudget / gaps
+	}
+
+	for offset := 0; offset < total; offset += chunkSize {
+		end := offset + chunkSize
+		if end > total {
+			end = total
+		}
+		if _, err := w.Write(data[offset:end]); err != nil {
+			return err
+		}
+		if end < total && delay > 0 {
+			time.Sleep(delay)
+		}
+	}
+	return nil
+}
+
 // tunnel relays bytes to the backend, replaying the ClientHello bytes we
 // already swallowed so the destination still sees the full handshake. src is
 // where the rest of the client's bytes come from; it may buffer more than
 // clientConn exposes, so the raw conn is never read directly.
-func tunnel(clientConn net.Conn, src io.Reader, peeked io.Reader, backendAddr string) {
+func tunnel(clientConn net.Conn, src io.Reader, peeked io.Reader, backendAddr string, cfg *config.Config) (bytesSent int64, bytesReceived int64) {
+	if backendAddr == "" {
+		slog.Error("tunnel dial skipped: empty backend address")
+		return 0, 0
+	}
 	backend, err := net.DialTimeout("tcp", backendAddr, 5*time.Second)
 	if err != nil {
 		slog.Error("tunnel dial failed", "backend", backendAddr, "error", err)
-		return
+		return 0, 0
 	}
 	defer backend.Close()
 
-	var wg sync.WaitGroup
-	wg.Add(2)
+	if tc, ok := clientConn.(*net.TCPConn); ok {
+		_ = tc.SetKeepAlive(true)
+		_ = tc.SetKeepAlivePeriod(30 * time.Second)
+	}
+	if tc, ok := backend.(*net.TCPConn); ok {
+		_ = tc.SetKeepAlive(true)
+		_ = tc.SetKeepAlivePeriod(30 * time.Second)
+	}
+
+	var upBytes, downBytes atomic.Int64
+	doneUp := make(chan struct{})
+	doneDown := make(chan struct{})
+
+	// Upstream: client -> backend
 	go func() {
-		defer wg.Done()
-		_, _ = io.Copy(clientConn, backend)
-		if tc, ok := clientConn.(*net.TCPConn); ok {
-			_ = tc.CloseWrite()
-		}
-	}()
-	go func() {
-		defer wg.Done()
+		defer close(doneUp)
+		var totalUp int64
 		if peeked != nil {
-			_, _ = io.Copy(backend, peeked)
+			var n int64
+			var err error
+			if cfg != nil && cfg.SNI.EnableFragmentation && cfg.SNI.FragmentSize > 0 {
+				data, readErr := io.ReadAll(peeked)
+				if readErr == nil && len(data) > 0 {
+					err = sendFragmented(backend, data, cfg.SNI.FragmentSize, cfg.SNI.FragmentDelayMs)
+					n = int64(len(data))
+				}
+			} else {
+				n, err = io.Copy(backend, peeked)
+			}
+			totalUp += n
+			if err != nil {
+				upBytes.Store(totalUp)
+				_ = backend.Close()
+				_ = clientConn.Close()
+				return
+			}
 		}
-		_, _ = io.Copy(backend, src)
+		n, err := io.Copy(backend, src)
+		totalUp += n
+		upBytes.Store(totalUp)
+		if err != nil {
+			_ = backend.Close()
+			_ = clientConn.Close()
+			return
+		}
 		if tc, ok := backend.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
+		} else {
+			_ = backend.Close()
 		}
 	}()
-	wg.Wait()
+
+	// Downstream: backend -> client
+	go func() {
+		defer close(doneDown)
+		n, _ := io.Copy(clientConn, backend)
+		downBytes.Store(n)
+		if tc, ok := clientConn.(*net.TCPConn); ok {
+			_ = tc.CloseWrite()
+		} else {
+			_ = clientConn.Close()
+		}
+	}()
+
+	// Wait for completion cleanly without truncating downloads:
+	// - If downstream finishes (backend sent response and closed), give client 5s grace period to finish/close.
+	// - If upstream finishes (client closed write side), wait for backend while actively transferring data.
+	select {
+	case <-doneDown:
+		select {
+		case <-doneUp:
+		case <-time.After(5 * time.Second):
+			_ = clientConn.Close()
+			_ = backend.Close()
+			<-doneUp
+		}
+	case <-doneUp:
+		for {
+			prevDown := downBytes.Load()
+			select {
+			case <-doneDown:
+				return upBytes.Load(), downBytes.Load()
+			case <-time.After(30 * time.Second):
+				if downBytes.Load() == prevDown {
+					_ = clientConn.Close()
+					_ = backend.Close()
+					<-doneDown
+					return upBytes.Load(), downBytes.Load()
+				}
+			}
+		}
+	}
+
+	return upBytes.Load(), downBytes.Load()
 }
 
 // serveTLS wraps the already-peeked connection so the TLS layer reads the

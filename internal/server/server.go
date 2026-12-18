@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 	"kairo/internal/config"
 	"kairo/internal/database"
 	"kairo/internal/metrics"
+	"kairo/internal/resolve"
 	"kairo/internal/state"
 )
 
@@ -28,22 +30,31 @@ type GetCertificate func(*tls.ClientHelloInfo) (*tls.Certificate, error)
 // Server carries everything a request needs to be answered: the config, the
 // policy state, the version string, the rate limiters and the metrics.
 type Server struct {
-	cfg          *config.Config
-	st           *state.State
-	db           *database.DB
-	Version      string
-	Metrics      *metrics.Metrics
-	getCert      GetCertificate
-	start        time.Time
-	dnsLimiter   *rate.Limiter
-	apiLimiter   *rate.Limiter
-	userLimiters sync.Map // map[int]*rate.Limiter per user ID, 0 = legacy admin (unlimited)
+	cfg            *config.Config
+	cfgPath        string
+	cfgMu          sync.RWMutex
+	st             *state.State
+	db             *database.DB
+	Version        string
+	Metrics        *metrics.Metrics
+	getCert        GetCertificate
+	start          time.Time
+	dnsLimiter     *rate.Limiter
+	apiLimiter     *rate.Limiter
+	userLimiters   sync.Map // map[int]*rate.Limiter per user ID, 0 = legacy admin (unlimited)
+	forwardRulesMu sync.RWMutex
+	forwardRules   []database.DNSForwardRule
+}
+
+// SetCfgPath configures the on-disk config file path for persisting settings updates.
+func (s *Server) SetCfgPath(path string) {
+	s.cfgPath = path
 }
 
 // New wires up a Server from a loaded config, policy state, metric registry and
 // a TLS certificate source. getCert may be nil, in which case DoT is disabled.
 func New(cfg *config.Config, st *state.State, version string, m *metrics.Metrics, getCert GetCertificate) *Server {
-	return &Server{
+	s := &Server{
 		cfg:        cfg,
 		st:         st,
 		Version:    version,
@@ -53,6 +64,56 @@ func New(cfg *config.Config, st *state.State, version string, m *metrics.Metrics
 		dnsLimiter: rate.NewLimiter(rate.Limit(cfg.Rate.DNS), cfg.Rate.DNSBurst),
 		apiLimiter: rate.NewLimiter(rate.Limit(cfg.Rate.API), cfg.Rate.APIBurst),
 	}
+	resolve.Configure(cfg.DNS.FastestRacing, cfg.DNS.ServeStale)
+	_ = s.ReloadDNSForwardRules()
+	return s
+}
+
+// ReloadDNSForwardRules merges forwarding rules from config.yaml and the database.
+func (s *Server) ReloadDNSForwardRules() error {
+	var rules []database.DNSForwardRule
+	if s.cfg != nil {
+		for _, cf := range s.cfg.DNSForwards {
+			pat := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(cf.Pattern, "*.")))
+			pat = strings.TrimSpace(strings.TrimSuffix(pat, "."))
+			if pat != "" && len(cf.Nameservers) > 0 {
+				rules = append(rules, database.DNSForwardRule{
+					Pattern:     pat,
+					Nameservers: cf.Nameservers,
+					Description: cf.Description,
+				})
+			}
+		}
+	}
+	if s.db != nil {
+		dbRules, err := s.db.ListDNSForwardRules()
+		if err == nil {
+			rules = append(rules, dbRules...)
+		}
+	}
+	s.forwardRulesMu.Lock()
+	s.forwardRules = rules
+	s.forwardRulesMu.Unlock()
+	return nil
+}
+
+// matchDNSForward checks if domain matches any forward rule and returns custom nameservers.
+func (s *Server) matchDNSForward(domain string) ([]string, bool) {
+	s.forwardRulesMu.RLock()
+	defer s.forwardRulesMu.RUnlock()
+
+	domain = strings.ToLower(strings.TrimSpace(strings.TrimSuffix(domain, ".")))
+	if domain == "" || len(s.forwardRules) == 0 {
+		return nil, false
+	}
+
+	for _, rule := range s.forwardRules {
+		pat := rule.Pattern
+		if domain == pat || strings.HasSuffix(domain, "."+pat) {
+			return rule.Nameservers, true
+		}
+	}
+	return nil, false
 }
 
 // allowAPI checks per-user rate limit. 0 means unlimited.

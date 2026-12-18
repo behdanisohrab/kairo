@@ -12,7 +12,10 @@ import { FiAlertCircle } from 'react-icons/fi'
 const Login = lazy(() => import('./pages/Login'))
 const AdminOverview = lazy(() => import('./pages/admin/Overview'))
 const Users = lazy(() => import('./pages/admin/Users'))
+const AdminIPs = lazy(() => import('./pages/admin/IPs'))
 const Domains = lazy(() => import('./pages/admin/Domains'))
+const AdminSettings = lazy(() => import('./pages/admin/Settings'))
+const AdminBackup = lazy(() => import('./pages/admin/Backup'))
 const Traffic = lazy(() => import('./pages/Traffic'))
 const UserDashboard = lazy(() => import('./pages/user/Dashboard'))
 const Guide = lazy(() => import('./pages/Guide'))
@@ -139,7 +142,10 @@ function AppRoutes() {
               <Route path="/login" element={<PublicOnly><Login /></PublicOnly>} />
               <Route path="/admin" element={<Guard admin><Layout><AdminOverview /></Layout></Guard>} />
               <Route path="/admin/users" element={<Guard admin><Layout><Users /></Layout></Guard>} />
+              <Route path="/admin/ips" element={<Guard admin><Layout><AdminIPs /></Layout></Guard>} />
               <Route path="/admin/domains" element={<Guard admin><Layout><Domains /></Layout></Guard>} />
+              <Route path="/admin/settings" element={<Guard admin><Layout><AdminSettings /></Layout></Guard>} />
+              <Route path="/admin/backup" element={<Guard admin><Layout><AdminBackup /></Layout></Guard>} />
               <Route path="/traffic" element={<Guard><Layout><Traffic /></Layout></Guard>} />
               <Route path="/dashboard" element={<Guard><Layout><UserDashboard /></Layout></Guard>} />
               <Route path="/guide" element={<Guard><Layout><Guide /></Layout></Guard>} />

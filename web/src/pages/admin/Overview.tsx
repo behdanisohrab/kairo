@@ -1,17 +1,23 @@
 import { useState, useEffect, useMemo } from 'react'
 import { Link } from 'react-router-dom'
-import { api } from '../../api'
-import type { UserData, ConnectionLogData, NameCount } from '../../api'
+import { api, type UserData, type ConnectionLogData, type NameCount } from '../../api'
 import { useToast } from '../../components/ui/Toast'
+import { PageHeader } from '../../components/ui/PageHeader'
+import { StatCard } from '../../components/ui/StatCard'
+import { Section } from '../../components/ui/Section'
+import { DataTable, type Column } from '../../components/ui/DataTable'
 import { useI18n } from '../../lib/i18n'
-import { FiUsers, FiActivity, FiArrowRight, FiRefreshCw, FiShield, FiServer } from 'react-icons/fi'
+import { fmtBytes, fmtDateTime, fmtNumber, fmtUptime } from '../../lib/fmt'
+import { FiUsers, FiActivity, FiRefreshCw, FiServer, FiHardDrive, FiClock } from 'react-icons/fi'
 
 interface HealthData {
   ok?: boolean
   version?: string
   uptime?: string
+  uptime_seconds?: number
   host?: string
   vps_ip?: string
+  vps_ipv6?: string
   checks?: { database?: { ok?: boolean; error?: string }; allowlisted?: number; restricted?: number; direct?: number }
 }
 
@@ -20,11 +26,13 @@ export default function Overview() {
   const [recent, setRecent] = useState<ConnectionLogData[]>([])
   const [topDomains, setTopDomains] = useState<NameCount[]>([])
   const [connections, setConnections] = useState(0)
+  const [totalBytes, setTotalBytes] = useState(0)
+  const [uniqueIPs, setUniqueIPs] = useState(0)
   const [health, setHealth] = useState<HealthData>({})
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
   const { error } = useToast()
-  const { t } = useI18n()
+  const { t, lang } = useI18n()
 
   const load = async (showSpinner = true) => {
     if (showSpinner) setLoading(true)
@@ -37,6 +45,8 @@ export default function Overview() {
         setRecent(tr.recent ?? [])
         setTopDomains(tr.top_domains ?? [])
         setConnections(tr.connections ?? 0)
+        setTotalBytes(tr.total_bytes ?? 0)
+        setUniqueIPs(tr.unique_ips ?? 0)
       }
       setHealth(await api.health())
     } catch (e) {
@@ -56,119 +66,141 @@ export default function Overview() {
   const admins = useMemo(() => users.filter((u) => u.role === 'admin').length, [users])
   const dbOk = health.checks?.database?.ok !== false
 
-  if (loading) {
-    return (
-      <div className="space-y-4">
-        <div className="skeleton h-8 w-48" />
-        <div className="grid gap-3 sm:grid-cols-3"><div className="skeleton h-28 rounded-[18px]" /><div className="skeleton h-28 rounded-[18px]" /><div className="skeleton h-28 rounded-[18px]" /></div>
-        <div className="skeleton h-64 rounded-[18px]" />
-      </div>
-    )
-  }
+  const recentCols: Column<ConnectionLogData>[] = [
+    { key: 'ip', header: 'IP', className: 'mono text-xs', cell: (l) => l.ip },
+    { key: 'user', header: t('traffic.userCol'), cell: (l) => <span className="badge">{l.username || '—'}</span> },
+    { key: 'domain', header: t('traffic.domainCol'), className: 'mono text-xs break-all', cell: (l) => l.domain },
+    { key: 'bytes', header: t('traffic.bandwidth'), className: 'mono text-xs', cell: (l) => fmtBytes(l.total_bytes ?? 0, lang) },
+    { key: 'time', header: t('traffic.timeCol'), className: 'whitespace-nowrap text-xs text-[var(--color-ink-3)]', cell: (l) => fmtDateTime(lang, l.created_at) },
+  ]
+
+  const userCols: Column<UserData>[] = [
+    { key: 'username', header: 'User', className: 'font-medium', cell: (u) => u.username },
+    { key: 'role', header: 'Role', cell: (u) => <span className="badge">{u.role}</span> },
+    { key: 'used', header: t('users.dataUsed'), className: 'mono text-xs', cell: (u) => fmtBytes(u.bytes_used ?? 0, lang) },
+    { key: 'login', header: 'Last login', className: 'text-xs text-[var(--color-ink-3)]', cell: (u) => (u.last_login ? fmtDateTime(lang, u.last_login) : '—') },
+  ]
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h1 className="text-[22px] font-semibold tracking-[-0.02em]">{t('overview.title')}</h1>
-          <p className="mt-1 text-sm text-[var(--color-ink-3)]">{t('overview.subtitle')}</p>
+      <PageHeader
+        title={t('overview.title')}
+        subtitle={t('overview.subtitle')}
+        actions={
+          <button onClick={() => load(false)} disabled={refreshing} className="btn btn-outline btn-sm inline-flex items-center gap-1.5">
+            <FiRefreshCw size={12} className={refreshing ? 'animate-spin' : ''} /> {refreshing ? t('common.refreshing') : t('common.refresh')}
+          </button>
+        }
+      />
+
+      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+        <StatCard
+          label={t('overview.totalUsers')}
+          value={loading ? '…' : fmtNumber(lang, users.length)}
+          hint={`${admins} admin · ${users.length - admins} user`}
+          icon={<FiUsers size={16} />}
+          to="/admin/users"
+        />
+        <StatCard
+          label={`${t('traffic.requests')} (24h)`}
+          value={loading ? '…' : fmtNumber(lang, connections)}
+          hint={`${fmtNumber(lang, uniqueIPs)} ${t('traffic.uniqueIps')}`}
+          icon={<FiActivity size={16} />}
+          tone="brand"
+          to="/traffic"
+        />
+        <StatCard
+          label={t('overview.bandwidth24h')}
+          value={loading ? '…' : fmtBytes(totalBytes, lang)}
+          hint={topDomains.slice(0, 2).map((d) => d.name).join(', ') || undefined}
+          icon={<FiHardDrive size={16} />}
+          tone="emerald"
+          to="/traffic"
+        />
+        <StatCard
+          label={t('overview.health')}
+          value={dbOk ? t('overview.online') : t('overview.degraded')}
+          hint={`${health.version || '–'} · ${fmtUptime(lang, health.uptime_seconds)}`}
+          icon={<FiServer size={16} />}
+          tone={dbOk ? 'emerald' : 'rose'}
+          action={<a href="/healthz?detailed=1" target="_blank" rel="noreferrer" className="text-[var(--color-brand)] hover:underline">{t('common.details')} →</a>}
+        />
+      </div>
+
+      <Section title={t('overview.systemInfo')} description={`${health.host || '—'}${health.vps_ip ? ` · ${health.vps_ip}` : ''}${health.vps_ipv6 ? ` · ${health.vps_ipv6}` : ''}`}>
+        <div className="grid gap-3 sm:grid-cols-3">
+          <div className="flex items-center justify-between rounded-lg border border-[var(--color-border)] px-4 py-3">
+            <span className="text-xs text-[var(--color-ink-3)]">{t('traffic.uptime')}</span>
+            <span className="mono inline-flex items-center gap-1.5 text-xs font-semibold"><FiClock size={12} /> {fmtUptime(lang, health.uptime_seconds)}</span>
+          </div>
+          <div className="flex items-center justify-between rounded-lg border border-[var(--color-border)] px-4 py-3">
+            <span className="text-xs text-[var(--color-ink-3)]">{t('overview.allowlistedRestricted')}</span>
+            <span className="mono text-xs font-semibold">{fmtNumber(lang, health.checks?.allowlisted ?? 0)} / {fmtNumber(lang, health.checks?.restricted ?? 0)}</span>
+          </div>
+          <div className="flex items-center justify-between rounded-lg border border-[var(--color-border)] px-4 py-3">
+            <span className="text-xs text-[var(--color-ink-3)]">{t('common.version')}</span>
+            <span className="mono text-xs font-semibold">{health.version || '–'}</span>
+          </div>
         </div>
-        <button onClick={() => load(false)} disabled={refreshing} className="btn btn-outline btn-sm inline-flex items-center gap-1.5">
-          <FiRefreshCw size={12} className={refreshing ? 'animate-spin' : ''} /> {refreshing ? t('common.refreshing') : t('common.refresh')}
-        </button>
-      </div>
+      </Section>
 
-      <div className="grid gap-3 sm:grid-cols-3">
-        <Link to="/admin/users" className="card card-hover p-5 no-underline group">
-          <div className="flex items-start justify-between">
-            <div className="grid h-8 w-8 place-items-center rounded-xl bg-[var(--color-raised)] border text-[var(--color-ink-2)]"><FiUsers size={16} /></div>
-            <span className="inline-flex items-center gap-1 text-xs text-[var(--color-ink-4)] group-hover:text-[var(--color-ink-3)]">{t('common.manage')} <FiArrowRight size={10} /></span>
-          </div>
-          <div className="mt-3">
-            <div className="text-xs font-semibold tracking-wide text-[var(--color-ink-4)] uppercase">{t('overview.totalUsers')}</div>
-            <div className="mt-1 text-[28px] font-semibold leading-none tracking-[-0.03em]">{users.length}</div>
-            <div className="mt-1.5 text-xs leading-4 text-[var(--color-ink-3)] line-clamp-1">{admins} admin · {users.length - admins} user</div>
-          </div>
-        </Link>
-
-        <Link to="/traffic" className="card card-hover p-5 no-underline group">
-          <div className="flex items-start justify-between">
-            <div className="grid h-8 w-8 place-items-center rounded-xl bg-[var(--color-raised)] border text-[var(--color-ink-2)]"><FiActivity size={16} /></div>
-            <span className="inline-flex items-center gap-1 text-xs text-[var(--color-ink-4)] group-hover:text-[var(--color-ink-3)]">{t('common.viewAll')} <FiArrowRight size={10} /></span>
-          </div>
-          <div className="mt-3">
-            <div className="text-xs font-semibold tracking-wide text-[var(--color-ink-4)] uppercase">{t('traffic.requests')} (24h)</div>
-            <div className="mt-1 text-[28px] font-semibold leading-none tracking-[-0.03em]">{connections}</div>
-            <div className="mt-1.5 text-xs leading-4 text-[var(--color-ink-3)] line-clamp-1">
-              {(topDomains.slice(0, 3).map((d) => d.name).join(', ') || '\u00A0')}
-            </div>
-          </div>
-        </Link>
-
-        <a href="/healthz?detailed=1" target="_blank" rel="noreferrer" className="card card-hover p-5 no-underline group">
-          <div className="flex items-start justify-between">
-            <div className="grid h-8 w-8 place-items-center rounded-xl bg-[var(--color-raised)] border text-[var(--color-ink-2)]"><FiServer size={16} /></div>
-            <span className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium border ${dbOk ? 'bg-[var(--color-emerald-soft)] text-emerald-700' : 'bg-red-50 text-red-700'}`} style={{ borderColor: dbOk ? '#bbf7d0' : '#fecaca' }}>
-              <span className={`h-1.5 w-1.5 rounded-sm ${dbOk ? 'bg-emerald-500' : 'bg-red-500'}`} /> {dbOk ? t('overview.ok') : t('overview.degraded')}
-            </span>
-          </div>
-          <div className="mt-3">
-            <div className="text-xs font-semibold tracking-wide text-[var(--color-ink-4)] uppercase">{t('overview.health')}</div>
-            <div className="mt-1 text-lg font-semibold leading-tight tracking-[-0.02em] mono">{health.version || '–'}</div>
-            <div className="mt-1.5 text-xs leading-4 text-[var(--color-ink-3)] line-clamp-1">
-              {health.host || ''}{health.vps_ip ? ` · ${health.vps_ip}` : ''}
-            </div>
-          </div>
-        </a>
-      </div>
-
-      <div className="grid gap-4 lg:grid-cols-2">
+      <Section
+        title={t('traffic.recent')}
+        actions={<Link to="/traffic" className="text-xs font-medium text-[var(--color-brand)] no-underline hover:underline">{t('common.viewAll')} →</Link>}
+      >
         <div className="card overflow-hidden">
-          <div className="flex items-center justify-between border-b px-5 py-3">
-            <h3 className="text-sm font-semibold tracking-tight flex items-center gap-1.5"><FiActivity size={14} /> {t('traffic.recent')}</h3>
-            <Link to="/traffic" className="inline-flex items-center gap-1 text-xs font-medium text-[var(--color-brand)] no-underline hover:underline">{t('common.viewAll')} <FiArrowRight size={10} /></Link>
-          </div>
-          {recent.length === 0 ? (
-            <p className="p-8 text-center text-sm text-[var(--color-ink-3)]">{t('traffic.noRecent')}</p>
-          ) : (
-            <div className="divide-y" style={{ borderColor: 'var(--color-border)' }}>
-              {recent.slice(0, 6).map((l) => (
-                <div key={l.id} className="flex items-center gap-3 px-5 py-3">
-                  <span className="mono min-w-0 flex-1 truncate text-xs text-[var(--color-ink-2)]">{l.ip}</span>
-                  <span className="hidden sm:inline shrink-0 rounded-md border bg-[var(--color-raised)] px-2 py-0.5 text-[11px] text-[var(--color-ink-3)]">{l.username || '—'}</span>
-                  <span className="mono min-w-0 flex-1 truncate text-xs text-[var(--color-ink-4)]">{l.domain}</span>
-                  <span className="shrink-0 text-xs text-[var(--color-ink-4)]">{new Date(l.created_at).toLocaleTimeString()}</span>
+          <DataTable
+            columns={recentCols}
+            rows={recent.slice(0, 8)}
+            rowKey={(l) => l.id}
+            emptyTitle={t('traffic.noRecent')}
+            mobileRow={(l) => (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="mono min-w-0 truncate text-xs font-semibold">{l.domain}</span>
+                  <span className="mono shrink-0 text-xs font-semibold">{fmtBytes(l.total_bytes ?? 0, lang)}</span>
                 </div>
-              ))}
-            </div>
-          )}
+                <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--color-ink-3)]">
+                  <span className="flex min-w-0 items-center gap-1.5">
+                    <span className="badge shrink-0">{l.username || '—'}</span>
+                    <span className="mono truncate">{l.ip}</span>
+                  </span>
+                  <span className="shrink-0 text-[var(--color-ink-4)]">{fmtDateTime(lang, l.created_at)}</span>
+                </div>
+              </div>
+            )}
+          />
         </div>
+      </Section>
 
+      <Section
+        title={t('overview.users')}
+        actions={<Link to="/admin/users" className="text-xs font-medium text-[var(--color-brand)] no-underline hover:underline">{t('common.manage')} →</Link>}
+      >
         <div className="card overflow-hidden">
-          <div className="flex items-center justify-between border-b px-5 py-3">
-            <h3 className="text-sm font-semibold tracking-tight flex items-center gap-1.5"><FiShield size={14} /> {t('overview.users')}</h3>
-            <Link to="/admin/users" className="inline-flex items-center gap-1 text-xs font-medium text-[var(--color-brand)] no-underline hover:underline">{t('common.manage')} <FiArrowRight size={10} /></Link>
-          </div>
-          {users.length === 0 ? (
-            <div className="p-8 text-center text-sm text-[var(--color-ink-3)]">No users found.</div>
-          ) : (
-            <div className="table-wrap">
-              <table className="table">
-                <thead><tr><th>User</th><th>Role</th><th>Last login</th></tr></thead>
-                <tbody>
-                  {users.slice(0, 6).map((u) => (
-                    <tr key={u.id}>
-                      <td className="font-medium">{u.username}</td>
-                      <td><span className="badge" style={{ background: u.role === 'admin' ? 'var(--color-ink)' : 'var(--color-raised)', color: u.role === 'admin' ? 'var(--color-bg)' : 'var(--color-ink-2)', borderColor: u.role === 'admin' ? 'var(--color-ink)' : 'var(--color-border)' }}>{u.role}</span></td>
-                      <td className="text-xs text-[var(--color-ink-3)]">{u.last_login ? new Date(u.last_login).toLocaleString() : '-'}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
+          <DataTable
+            columns={userCols}
+            rows={users.slice(0, 8)}
+            rowKey={(u) => u.id}
+            emptyTitle={t('overview.noUsers')}
+            mobileRow={(u) => (
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex min-w-0 items-center gap-2">
+                  <span className="grid h-7 w-7 shrink-0 place-items-center rounded-full border bg-[var(--color-raised)] text-[11px] font-bold">
+                    {u.username[0]?.toUpperCase()}
+                  </span>
+                  <span className="truncate text-sm font-medium">{u.username}</span>
+                  <span className="badge shrink-0">{u.role}</span>
+                </div>
+                <div className="shrink-0 text-end">
+                  <div className="mono text-[11px] font-semibold">{fmtBytes(u.bytes_used ?? 0, lang)}</div>
+                  <div className="text-[10px] text-[var(--color-ink-4)]">{u.last_login ? fmtDateTime(lang, u.last_login) : '—'}</div>
+                </div>
+              </div>
+            )}
+          />
         </div>
-      </div>
+      </Section>
     </div>
   )
 }

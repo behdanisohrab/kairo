@@ -235,3 +235,87 @@ Admin only. Returns `version`, `host`, `admin_url`, `doh_url`, `vps_ip`, `uptime
 ## Web UI
 
 The UI is built with `bun` (`oven/bun:1-alpine` in Docker, `web/bun.lock`), Vite 8, React 19, Tailwind 4, `react-icons`. Routes: `/login`, `/admin` (Overview with system status), `/admin/users`, `/admin/domains` (Tunnelled/Direct tabs), `/traffic` (charts + sortable top tables, both roles), `/dashboard`, `/guide`. Features: light/dark (`system`), EN/FA RTL (`Vazirmatn`), responsive minimal design, domain/IP management (hot-reload), user domain checker (`/api/domain/check` + request).
+
+
+## IPv6, CIDR and per-user quotas
+
+- `vps_ipv6` enables AAAA answers for restricted domains. HTTPS/SVCB records
+  are silenced for split domains; EDNS0 is preserved on all synthetic replies.
+- Allowlist entries accept both single IPs and CIDR ranges (e.g.
+  `10.0.0.0/24`). Only admins may define CIDR ranges. Overlaps are rejected
+  with codes such as `ip_already_exists`, `ip_covered_by_cidr` and
+  `ip_limit_reached`.
+- `GET /api/me/ips` returns `{ips, limit, count, at_limit, client_ip,
+  client_ip_covered, client_ip_covered_by}`.
+
+### GET /api/me/usage  (any auth)
+### GET /api/users/:id/usage  (admin)
+Returns quota usage and remaining values:
+```json
+{
+  "ok": true,
+  "user_id": 7,
+  "username": "alice",
+  "data": {"used": 4294967296, "limit": 10737418240, "remaining": 6442450944, "unlimited": false},
+  "requests": {"rate_limit": 100, "unlimited": false},
+  "ips": {"used": 2, "limit": 5, "remaining": 3, "unlimited": false}
+}
+```
+`data_limit` is stored in bytes (`0` = unlimited) and enforced at the SNI
+tunnel. When a user exceeds the limit new tunnel connections are rejected.
+
+### POST|PATCH /api/users/:id/data-limit  (admin)
+Body `{ "data_limit": <bytes> }`; `0` means unlimited.
+
+### PATCH|PUT /api/users/:id  (admin)
+Update `username` and/or `password` (blank password keeps the existing hash).
+Returns `409` if the username is taken.
+
+### GET /api/users?from=YYYY-MM-DD&to=YYYY-MM-DD  (admin)
+Optional inclusive UTC range filters each user's `bytes_used`.
+User objects include `data_limit`, `ip_limit`, `bytes_used`.
+
+## Admin IPs and DNS forwarding
+
+### GET /api/admin/ips?user_id=&search=  (admin)
+### POST /api/admin/ips  (admin)
+Body `{ "user_id": 1, "ip": "10.0.0.0/24" }`.
+### DELETE /api/admin/ips/:id  (admin)
+
+### GET|POST /api/dns-forwards  (admin)
+POST body `{ "pattern": "local.example", "nameservers": ["10.0.0.53:53"], "description": "..." }`.
+### DELETE /api/dns-forwards/:id  (admin)
+
+## Batch domains
+
+### POST|DELETE /api/restricted/batch  (admin)
+### POST|DELETE /api/direct/batch  (admin)
+Body `{ "domains": ["example.com", "cdn.example.com"] }`. Returns `{ok, added|removed}`.
+
+## Runtime settings
+
+### GET /api/settings  (admin)
+### POST|PUT /api/settings  (admin)
+Reads/updates `sni` (fragmentation) and `dns` (racing/serve-stale) settings and
+persists them to the config file when a config path is set.
+
+### POST /api/settings/flush-cache  (admin)
+Flushes the in-memory DNS cache.
+
+## Encrypted backups (.kbk)
+
+Kairo backups use its own `.kbk` format (magic `KAIROBK1`): gzip-compressed JSON
+encrypted with AES-256-GCM using an Argon2id-derived key. The bundle contains
+database tables, restricted/direct domain lists and `config.yaml` (sessions are
+never restored).
+
+- `POST /api/backup/create` (admin) — body `{password, password_confirm}`,
+  streams `kairo-backup-YYYY-MM-DD.kbk`.
+- `POST /api/backup/preview` (admin) — multipart `file` + `password`; returns a
+  summary without changing anything.
+- `POST /api/backup/restore` (admin) — multipart `file`, `password`, optional
+  `restore_config=1`.
+
+CLI equivalents: `kairo backup -o out.kbk -p <pass>` and
+`kairo restore <file.kbk> -p <pass> [--with-config]`. Passwords may also be
+provided via `KAIRO_BACKUP_PASSWORD`.

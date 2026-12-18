@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"embed"
 	"encoding/base64"
 	"encoding/json"
@@ -9,6 +10,8 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -16,6 +19,7 @@ import (
 
 	"github.com/miekg/dns"
 
+	"kairo/internal/config"
 	"kairo/internal/netutil"
 )
 
@@ -37,9 +41,69 @@ func (s *Server) BuildHandler() http.Handler {
 		mux.HandleFunc("/", s.handleStatus)
 	}
 
-	h := s.securityHeaders(mux)
+	h := s.httpRouter(mux)
+	h = s.securityHeaders(h)
 	h = s.corsMiddleware(h)
 	return s.logRequests(h)
+}
+
+func (s *Server) httpRouter(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host := r.Host
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+		}
+		host = strings.ToLower(strings.TrimSpace(host))
+
+		// If the request is for our own host, loopback, or VPS IP: pass to normal handler (UI, API, DoH)
+		if host == "" || host == "localhost" || host == "127.0.0.1" || host == "::1" ||
+			(s.cfg.Host != "" && host == strings.ToLower(s.cfg.Host)) ||
+			(s.cfg.VPSIP != "" && host == s.cfg.VPSIP) ||
+			(s.cfg.VPSIPv6 != "" && host == strings.ToLower(s.cfg.VPSIPv6)) {
+			next.ServeHTTP(w, r)
+			return
+		}
+
+		// Check if this domain is a restricted domain
+		normHost := config.NormalizeDomain(host)
+		if s.st.IsRestricted(normHost) {
+			clientIP := netutil.ParseHostIP(r.RemoteAddr)
+			if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+				parts := strings.Split(xff, ",")
+				if ip := net.ParseIP(strings.TrimSpace(parts[0])); ip != nil {
+					clientIP = ip
+				}
+			} else if xrip := r.Header.Get("X-Real-IP"); xrip != "" {
+				if ip := net.ParseIP(strings.TrimSpace(xrip)); ip != nil {
+					clientIP = ip
+				}
+			}
+
+			if !isAllowedForIP(s, clientIP) {
+				http.Error(w, "Forbidden: IP not allowlisted", http.StatusForbidden)
+				return
+			}
+
+			// Proxy HTTP request to the upstream target on port 80
+			backendAddr := s.st.ResolveTunnelAddrPort(normHost, "80")
+			targetURL, _ := url.Parse("http://" + r.Host)
+			proxy := httputil.NewSingleHostReverseProxy(targetURL)
+			proxy.Transport = &http.Transport{
+				DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+					return net.DialTimeout(network, backendAddr, 5*time.Second)
+				},
+				ResponseHeaderTimeout: 30 * time.Second,
+			}
+			proxy.ErrorHandler = func(rw http.ResponseWriter, req *http.Request, err error) {
+				slog.Warn("http proxy error", "host", r.Host, "error", err)
+				http.Error(rw, "Bad Gateway", http.StatusBadGateway)
+			}
+			proxy.ServeHTTP(w, r)
+			return
+		}
+
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) securityHeaders(next http.Handler) http.Handler {
@@ -79,7 +143,7 @@ func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 			allowed = true
 		}
 		// Also allow host itself
-		if s.cfg.Host != "" && strings.Contains(origin, s.cfg.Host) {
+		if s.cfg.Host != "" && isOriginAllowed(origin, s.cfg.Host) {
 			allowed = true
 		}
 		if allowed {
@@ -105,22 +169,22 @@ func isOriginAllowed(origin, targetURL string) bool {
 	if origin == targetURL {
 		return true
 	}
-	// Compare hosts
-	oHost := origin
-	if idx := strings.Index(oHost, "://"); idx >= 0 {
-		oHost = oHost[idx+3:]
+	cleanHost := func(u string) string {
+		h := u
+		if idx := strings.Index(h, "://"); idx >= 0 {
+			h = h[idx+3:]
+		}
+		if idx := strings.IndexByte(h, '/'); idx >= 0 {
+			h = h[:idx]
+		}
+		if host, _, err := net.SplitHostPort(h); err == nil {
+			h = host
+		}
+		return strings.ToLower(h)
 	}
-	if idx := strings.IndexByte(oHost, '/'); idx >= 0 {
-		oHost = oHost[:idx]
-	}
-	tHost := targetURL
-	if idx := strings.Index(tHost, "://"); idx >= 0 {
-		tHost = tHost[idx+3:]
-	}
-	if idx := strings.IndexByte(tHost, '/'); idx >= 0 {
-		tHost = tHost[:idx]
-	}
-	return oHost == tHost || oHost == strings.TrimPrefix(tHost, "www.")
+	oHost := cleanHost(origin)
+	tHost := cleanHost(targetURL)
+	return oHost != "" && (oHost == tHost || oHost == strings.TrimPrefix(tHost, "www."))
 }
 
 // webFS returns an http.FileSystem that serves the built frontend from web/dist/.
@@ -226,18 +290,22 @@ func (s *Server) handleDoH(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(out)
 }
 
-// clientIP gets the real client, trusting X-Forwarded-For only from a local
-// reverse proxy. Anywhere else a spoofed header just gets ignored.
+// clientIP gets the real client, trusting proxy headers (X-Forwarded-IP,
+// X-Forward-IP, X-Real-IP, X-Forwarded-For, X-Client-IP) when behind a local
+// or private reverse proxy. Anywhere else a spoofed header gets ignored.
 func (s *Server) clientIP(r *http.Request) net.IP {
 	ip := netutil.ParseHostIP(r.RemoteAddr)
 	if ip == nil {
 		return nil
 	}
-	if ip.IsLoopback() {
-		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-			first := strings.TrimSpace(strings.SplitN(xff, ",", 2)[0])
-			if fwd := net.ParseIP(first); fwd != nil {
-				return fwd
+	if ip.IsLoopback() || ip.IsPrivate() {
+		headers := []string{"X-Forwarded-IP", "X-Forward-IP", "X-Real-IP", "X-Forwarded-For", "X-Client-IP"}
+		for _, h := range headers {
+			if val := r.Header.Get(h); val != "" {
+				first := strings.TrimSpace(strings.SplitN(val, ",", 2)[0])
+				if fwd := net.ParseIP(first); fwd != nil {
+					return fwd
+				}
 			}
 		}
 	}
@@ -262,11 +330,13 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		}
 		host := ""
 		vpsIP := ""
+		vpsIPv6 := ""
 		adminURL := ""
 		dohURL := ""
 		if s.cfg != nil {
 			host = s.cfg.Host
 			vpsIP = s.cfg.VPSIP
+			vpsIPv6 = s.cfg.VPSIPv6
 			adminURL = s.cfg.EffectiveAdminURL()
 			dohURL = s.cfg.EffectiveDoHURL()
 		}
@@ -287,6 +357,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 			"uptime_seconds": int64(time.Since(s.start).Seconds()),
 			"host":           host,
 			"vps_ip":         vpsIP,
+			"vps_ipv6":       vpsIPv6,
 			"admin_url":      adminURL,
 			"doh_url":        dohURL,
 			"checks": map[string]interface{}{
@@ -306,6 +377,7 @@ type statusData struct {
 	Version          string
 	Host             string
 	VPSIP            string
+	VPSIPv6          string
 	AdminURL         string
 	DoHURL           string
 	Uptime           string
@@ -332,6 +404,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		Version:          s.Version,
 		Host:             s.cfg.Host,
 		VPSIP:            s.cfg.VPSIP,
+		VPSIPv6:          s.cfg.VPSIPv6,
 		AdminURL:         s.cfg.EffectiveAdminURL(),
 		DoHURL:           s.cfg.EffectiveDoHURL(),
 		Uptime:           time.Since(s.start).Round(time.Second).String(),

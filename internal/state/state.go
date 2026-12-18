@@ -18,6 +18,7 @@ import (
 
 	"kairo/internal/config"
 	"kairo/internal/fileutil"
+	"kairo/internal/netutil"
 	"kairo/internal/resolve"
 )
 
@@ -31,10 +32,20 @@ const (
 	DirectFilename = "direct.txt"
 )
 
+type dnsCacheEntry struct {
+	addr      string
+	expiresAt time.Time
+}
+
 // State owns the routing policy lists. Use NewState to construct one.
 type State struct {
 	mu               sync.RWMutex
+	vpsIP            net.IP
+	vpsIPv6          net.IP
+	dnsCacheMu       sync.RWMutex
+	dnsCache         map[string]dnsCacheEntry
 	allowed          map[string]struct{}
+	allowedCIDRs     map[string]*net.IPNet
 	domains          map[string]struct{}
 	direct           map[string]struct{}
 	domainsM         time.Time
@@ -73,8 +84,21 @@ func NewState(cfg *config.Config) (*State, error) {
 		ipSource = filepath.Join(dataDir, ipSource)
 	}
 
+	var vpsIP net.IP
+	if cfg.VPSIP != "" {
+		vpsIP = net.ParseIP(cfg.VPSIP)
+	}
+	var vpsIPv6 net.IP
+	if cfg.VPSIPv6 != "" {
+		vpsIPv6 = net.ParseIP(cfg.VPSIPv6)
+	}
+
 	s := &State{
+		vpsIP:            vpsIP,
+		vpsIPv6:          vpsIPv6,
+		dnsCache:         make(map[string]dnsCacheEntry),
 		allowed:          make(map[string]struct{}),
+		allowedCIDRs:     make(map[string]*net.IPNet),
 		domains:          make(map[string]struct{}),
 		direct:           make(map[string]struct{}),
 		domainsPath:      filepath.Join(dataDir, DomainsFilename),
@@ -82,10 +106,8 @@ func NewState(cfg *config.Config) (*State, error) {
 		ipSourcePath:     ipSource,
 		ipSourceInterval: time.Duration(cfg.IPSource.Interval) * time.Second,
 		Resolver:         resolve.DefaultResolver(cfg.Upstream),
-		TunnelAddr: func(domain string) string {
-			return net.JoinHostPort(domain, "443")
-		},
 	}
+	s.TunnelAddr = s.ResolveTunnelAddr
 
 	if err := s.load(); err != nil {
 		return nil, err
@@ -160,39 +182,57 @@ func (s *State) reloadListed(path string, mtime *time.Time, name string, norm fu
 }
 
 // SeedAllowed replaces the in-memory allowlist cache with the durable set
-// from the database (the union of all users' allowed IPs). Call once at
+// from the database (the union of all users' allowed IPs and CIDR ranges). Call once at
 // startup, after the legacy file migration and before serving traffic.
 func (s *State) SeedAllowed(ips []string) {
-	set := make(map[string]struct{}, len(ips))
+	set := make(map[string]struct{})
+	cidrs := make(map[string]*net.IPNet)
 	for _, v := range ips {
-		if ip := net.ParseIP(v); ip != nil {
+		v = strings.TrimSpace(v)
+		if _, ipnet, err := net.ParseCIDR(v); err == nil {
+			cidrs[ipnet.String()] = ipnet
+		} else if ip := net.ParseIP(v); ip != nil {
 			set[ip.String()] = struct{}{}
 		}
 	}
 	s.mu.Lock()
 	s.allowed = set
+	s.allowedCIDRs = cidrs
 	s.mu.Unlock()
-	slog.Info("allowlist cache seeded", "entries", len(set))
+	slog.Info("allowlist cache seeded", "ips", len(set), "cidrs", len(cidrs))
 }
 
-// IsAllowedIP reports whether the IP may be split-routed.
+// IsAllowedIP reports whether the IP may be split-routed, checking both
+// individual allowlisted IPs and allowlisted CIDR network ranges.
 func (s *State) IsAllowedIP(ip net.IP) bool {
 	if ip == nil {
 		return false
 	}
-	// Local tools and health checks always pass.
+	// Local tools, health checks, and the VPS itself always pass.
 	if ip.IsLoopback() {
+		return true
+	}
+	if s.vpsIP != nil && ip.Equal(s.vpsIP) {
+		return true
+	}
+	if s.vpsIPv6 != nil && ip.Equal(s.vpsIPv6) {
 		return true
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	_, ok := s.allowed[ip.String()]
-	return ok
+	if _, ok := s.allowed[ip.String()]; ok {
+		return true
+	}
+	for _, ipnet := range s.allowedCIDRs {
+		if ipnet.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 // AddAllowed adds an IP to the in-memory allowlist cache and reports whether
-// it was new. The durable copy lives in the database; callers persist there
-// first, then call this so DNS/SNI see the change immediately.
+// it was new.
 func (s *State) AddAllowed(ip net.IP) bool {
 	if ip == nil {
 		return false
@@ -207,8 +247,32 @@ func (s *State) AddAllowed(ip net.IP) bool {
 	return true
 }
 
-// RemoveAllowed drops an IP from the in-memory allowlist cache and reports
-// whether it was present. Callers remove the database row first.
+// AddAllowedString adds an IP or CIDR range to the in-memory allowlist cache.
+func (s *State) AddAllowedString(entry string) bool {
+	entry = strings.TrimSpace(entry)
+	if entry == "" {
+		return false
+	}
+	if _, ipnet, err := net.ParseCIDR(entry); err == nil {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.allowedCIDRs == nil {
+			s.allowedCIDRs = make(map[string]*net.IPNet)
+		}
+		key := ipnet.String()
+		if _, ok := s.allowedCIDRs[key]; ok {
+			return false
+		}
+		s.allowedCIDRs[key] = ipnet
+		return true
+	}
+	if ip := net.ParseIP(entry); ip != nil {
+		return s.AddAllowed(ip)
+	}
+	return false
+}
+
+// RemoveAllowed drops an IP from the in-memory allowlist cache.
 func (s *State) RemoveAllowed(ip net.IP) bool {
 	if ip == nil {
 		return false
@@ -223,16 +287,46 @@ func (s *State) RemoveAllowed(ip net.IP) bool {
 	return true
 }
 
+// RemoveAllowedString drops an IP or CIDR range from the in-memory allowlist cache.
+func (s *State) RemoveAllowedString(entry string) bool {
+	entry = strings.TrimSpace(entry)
+	if entry == "" {
+		return false
+	}
+	if _, ipnet, err := net.ParseCIDR(entry); err == nil {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		key := ipnet.String()
+		if _, ok := s.allowedCIDRs[key]; !ok {
+			return false
+		}
+		delete(s.allowedCIDRs, key)
+		return true
+	}
+	if ip := net.ParseIP(entry); ip != nil {
+		return s.RemoveAllowed(ip)
+	}
+	return false
+}
+
 func (s *State) AllowedList() []string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return sortedKeys(s.allowed)
+	keys := make([]string, 0, len(s.allowed)+len(s.allowedCIDRs))
+	for k := range s.allowed {
+		keys = append(keys, k)
+	}
+	for k := range s.allowedCIDRs {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 func (s *State) AllowedCount() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return len(s.allowed)
+	return len(s.allowed) + len(s.allowedCIDRs)
 }
 
 // matchesWithParents reports whether name or any parent suffix of it is in
@@ -349,6 +443,218 @@ func (s *State) DirectCount() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return len(s.direct)
+}
+
+// ResolveTunnelAddr resolves domain using the configured upstream resolver,
+// returning an IP:port address while ensuring it never loops back to the VPS IP
+// or loopback addresses. If resolution fails or returns no valid IP, it falls back
+// to domain:443.
+func (s *State) ResolveTunnelAddr(domain string) string {
+	domain = config.NormalizeDomain(domain)
+	if domain == "" {
+		return ""
+	}
+	if ip := net.ParseIP(domain); ip != nil {
+		if netutil.IsBlockedTargetIP(ip) || (s.vpsIP != nil && ip.Equal(s.vpsIP)) || (s.vpsIPv6 != nil && ip.Equal(s.vpsIPv6)) {
+			return ""
+		}
+		return net.JoinHostPort(domain, "443")
+	}
+
+	// Check cache
+	now := time.Now()
+	s.dnsCacheMu.RLock()
+	if entry, ok := s.dnsCache[domain]; ok && now.Before(entry.expiresAt) {
+		s.dnsCacheMu.RUnlock()
+		return entry.addr
+	}
+	s.dnsCacheMu.RUnlock()
+
+	var ips []net.IP
+	if s.Resolver != nil {
+		ips = s.Resolver(domain)
+	}
+
+	var chosenIP net.IP
+	// Prefer IPv4 to avoid broken IPv6 routes
+	for _, ip := range ips {
+		if netutil.IsBlockedTargetIP(ip) {
+			continue
+		}
+		if s.vpsIP != nil && ip.Equal(s.vpsIP) {
+			continue
+		}
+		if s.vpsIPv6 != nil && ip.Equal(s.vpsIPv6) {
+			continue
+		}
+		if ip4 := ip.To4(); ip4 != nil {
+			chosenIP = ip4
+			break
+		}
+	}
+	if chosenIP == nil {
+		for _, ip := range ips {
+			if netutil.IsBlockedTargetIP(ip) {
+				continue
+			}
+			if s.vpsIP != nil && ip.Equal(s.vpsIP) {
+				continue
+			}
+			if s.vpsIPv6 != nil && ip.Equal(s.vpsIPv6) {
+				continue
+			}
+			chosenIP = ip
+			break
+		}
+	}
+
+	if chosenIP != nil {
+		addr := net.JoinHostPort(chosenIP.String(), "443")
+		s.dnsCacheMu.Lock()
+		if s.dnsCache == nil {
+			s.dnsCache = make(map[string]dnsCacheEntry)
+		}
+		s.dnsCache[domain] = dnsCacheEntry{
+			addr:      addr,
+			expiresAt: now.Add(2 * time.Minute),
+		}
+		s.dnsCacheMu.Unlock()
+		return addr
+	}
+
+	return net.JoinHostPort(domain, "443")
+}
+
+// ResolveTunnelAddrPort resolves domain to its upstream IP and formats with custom port.
+func (s *State) ResolveTunnelAddrPort(domain, port string) string {
+	addr := s.ResolveTunnelAddr(domain)
+	if host, _, err := net.SplitHostPort(addr); err == nil {
+		return net.JoinHostPort(host, port)
+	}
+	return net.JoinHostPort(domain, port)
+}
+
+func (s *State) AddRestrictedBatch(domains []string) (added int, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	changed := false
+	for _, d := range domains {
+		d = config.NormalizeDomain(d)
+		if d == "" {
+			continue
+		}
+		if _, ok := s.domains[d]; !ok {
+			s.domains[d] = struct{}{}
+			added++
+			changed = true
+		}
+	}
+	if !changed {
+		return added, nil
+	}
+	return added, s.saveDomains()
+}
+
+func (s *State) RemoveRestrictedBatch(domains []string) (removed int, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	changed := false
+	for _, d := range domains {
+		d = config.NormalizeDomain(d)
+		if d == "" {
+			continue
+		}
+		if _, ok := s.domains[d]; ok {
+			delete(s.domains, d)
+			removed++
+			changed = true
+		}
+	}
+	if !changed {
+		return removed, nil
+	}
+	return removed, s.saveDomains()
+}
+
+func (s *State) AddDirectBatch(domains []string) (added int, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	changed := false
+	for _, d := range domains {
+		d = config.NormalizeDomain(d)
+		if d == "" {
+			continue
+		}
+		if _, ok := s.direct[d]; !ok {
+			s.direct[d] = struct{}{}
+			added++
+			changed = true
+		}
+	}
+	if !changed {
+		return added, nil
+	}
+	return added, s.saveDirect()
+}
+
+func (s *State) RemoveDirectBatch(domains []string) (removed int, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	changed := false
+	for _, d := range domains {
+		d = config.NormalizeDomain(d)
+		if d == "" {
+			continue
+		}
+		if _, ok := s.direct[d]; ok {
+			delete(s.direct, d)
+			removed++
+			changed = true
+		}
+	}
+	if !changed {
+		return removed, nil
+	}
+	return removed, s.saveDirect()
+}
+
+// SetAll atomically replaces the restricted and direct domain lists, both in
+// memory and on disk. Used by backup restore to swap the whole policy at once;
+// a failed save rolls the affected list back in memory so the cache never
+// drifts from what is reported.
+func (s *State) SetAll(domains, direct []string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	newDomains := make(map[string]struct{}, len(domains))
+	for _, d := range domains {
+		if d = config.NormalizeDomain(d); d != "" {
+			newDomains[d] = struct{}{}
+		}
+	}
+	newDirect := make(map[string]struct{}, len(direct))
+	for _, d := range direct {
+		if d = config.NormalizeDomain(d); d != "" {
+			newDirect[d] = struct{}{}
+		}
+	}
+
+	oldDomains, oldDirect := s.domains, s.direct
+	s.domains = newDomains
+	if err := s.saveDomains(); err != nil {
+		s.domains = oldDomains
+		return fmt.Errorf("persist domains.txt: %w", err)
+	}
+	s.direct = newDirect
+	if err := s.saveDirect(); err != nil {
+		s.direct = oldDirect
+		s.domains = oldDomains
+		if saveErr := s.saveDomains(); saveErr != nil {
+			slog.Error("restore rollback of domains.txt failed", "error", saveErr)
+		}
+		return fmt.Errorf("persist direct.txt: %w", err)
+	}
+	return nil
 }
 
 func (s *State) saveDomains() error {

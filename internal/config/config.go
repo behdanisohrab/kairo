@@ -20,7 +20,8 @@ import (
 type Config struct {
 	Host        string       `yaml:"host"`         // public hostname for DoH and the API (matched via SNI)
 	HostBackend string       `yaml:"host_backend"` // where host SNI goes when we are not terminating TLS
-	VPSIP       string       `yaml:"vps_ip"`       // public IP of this box, handed out for restricted domains
+	VPSIP       string       `yaml:"vps_ip"`       // public IPv4 of this box, handed out for restricted domains
+	VPSIPv6     string       `yaml:"vps_ipv6"`     // optional public IPv6 of this box, handed out for restricted AAAA
 	APIKey      string       `yaml:"api_key"`      // shared secret for /api/*, keep it long and ugly
 	Upstream    []string     `yaml:"upstream_dns"`
 	Listen      ListenConfig `yaml:"listen"`
@@ -45,6 +46,33 @@ type Config struct {
 	WebDir string `yaml:"web_dir"`
 	// SessionTTL is the session lifetime in hours. Defaults to 24.
 	SessionTTL int `yaml:"session_ttl"`
+	// DNSForwards specifies custom upstream nameservers for domain patterns.
+	DNSForwards []DNSForwardConfig `yaml:"dns_forwards"`
+	// SNI controls the SNI proxying behavior, including DPI ClientHello fragmentation.
+	SNI SNIConfig `yaml:"sni"`
+	// DNS controls upstream racing and serve-stale cache behavior.
+	DNS DNSConfig `yaml:"dns"`
+}
+
+// SNIConfig controls the SNI router and anti-DPI packet fragmentation.
+type SNIConfig struct {
+	EnableFragmentation bool `yaml:"enable_fragmentation" json:"enable_fragmentation"`
+	FragmentSize        int  `yaml:"fragment_size" json:"fragment_size"`
+	FragmentDelayMs     int  `yaml:"fragment_delay_ms" json:"fragment_delay_ms"`
+}
+
+// DNSConfig controls upstream racing and caching behavior.
+type DNSConfig struct {
+	FastestRacing bool `yaml:"fastest_racing" json:"fastest_racing"`
+	ServeStale    bool `yaml:"serve_stale" json:"serve_stale"`
+}
+
+// DNSForwardConfig specifies a domain pattern and the upstream nameservers to
+// forward queries for it to.
+type DNSForwardConfig struct {
+	Pattern     string   `yaml:"pattern"`
+	Nameservers []string `yaml:"nameservers"`
+	Description string   `yaml:"description"`
 }
 
 // IPSource feeds the allowlist generator: resolve the domains in DomainsFile,
@@ -117,6 +145,15 @@ func DefaultConfig() *Config {
 			RenewBeforeDays: 30,
 			HTTPListen:      ":80",
 		},
+		SNI: SNIConfig{
+			EnableFragmentation: true,
+			FragmentSize:        2,
+			FragmentDelayMs:     5,
+		},
+		DNS: DNSConfig{
+			FastestRacing: true,
+			ServeStale:    true,
+		},
 		WebDir:      "./web/dist",
 		SessionTTL:  24,
 	}
@@ -144,6 +181,7 @@ func NormalizeAndValidate(cfg *Config) error {
 	cfg.Host = NormalizeDomain(cfg.Host)
 	cfg.HostBackend = strings.TrimSpace(cfg.HostBackend)
 	cfg.VPSIP = strings.TrimSpace(cfg.VPSIP)
+	cfg.VPSIPv6 = strings.TrimSpace(cfg.VPSIPv6)
 	cfg.IPSource.DomainsFile = strings.TrimSpace(cfg.IPSource.DomainsFile)
 	cfg.AdminURL = strings.TrimSpace(cfg.AdminURL)
 	cfg.DoHURL = strings.TrimSpace(cfg.DoHURL)
@@ -153,6 +191,12 @@ func NormalizeAndValidate(cfg *Config) error {
 
 	if net.ParseIP(cfg.VPSIP) == nil {
 		return fmt.Errorf("invalid vps_ip %q", cfg.VPSIP)
+	}
+	if cfg.VPSIPv6 != "" {
+		ip6 := net.ParseIP(cfg.VPSIPv6)
+		if ip6 == nil || ip6.To4() != nil {
+			return fmt.Errorf("invalid vps_ipv6 %q: must be a valid IPv6 address", cfg.VPSIPv6)
+		}
 	}
 	if len(cfg.Upstream) == 0 {
 		return fmt.Errorf("upstream_dns must not be empty")
@@ -223,6 +267,15 @@ func NormalizeAndValidate(cfg *Config) error {
 	}
 	if cfg.SessionTTL <= 0 {
 		cfg.SessionTTL = 24
+	}
+
+	if cfg.SNI.EnableFragmentation {
+		if cfg.SNI.FragmentSize <= 0 {
+			cfg.SNI.FragmentSize = 2
+		}
+		if cfg.SNI.FragmentDelayMs < 0 {
+			cfg.SNI.FragmentDelayMs = 5
+		}
 	}
 
 	return nil

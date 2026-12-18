@@ -8,13 +8,18 @@ restricted domain, so its connection lands on the SNI router, which forwards it
 to the real destination while the TLS session stays end-to-end encrypted. Every
 other domain resolves normally and never touches the VPS.
 
-- Plain DNS on port 53, plus DNS over HTTPS and DNS over TLS.
-- An SNI router on port 443 that transparently proxies allowlisted clients.
-- A key-authenticated API to manage the allowlist and the restricted domain
-  list, with every change persisted to disk.
+- Plain DNS on port 53, plus DNS over HTTPS and DNS over TLS, with IPv6
+  (AAAA) support, EDNS0, upstream racing and a serve-stale DNS cache.
+- An SNI router on port 443 that transparently proxies allowlisted clients,
+  with optional TLS ClientHello fragmentation and SSRF-safe upstream dialing.
+- Per-user allowlists with CIDR ranges, IP limits, rate limits and byte-level
+  data quotas enforced at the tunnel.
+- A key-authenticated API and web panel for users, allowlists, restricted and
+  direct domains, custom DNS forwarding, traffic analytics and settings.
 - An IP generator that resolves a plain list of client domains into
   allowlisted addresses, either periodically or on demand.
 - Hot reload of the policy files, so edits are picked up without restarts.
+- Encrypted Kairo backups (`.kbk`, AES-256-GCM + Argon2id) from CLI or panel.
 - Reverse-proxy friendly, Docker ready, and licensed under BSD-3-Clause.
 
 ## How it works
@@ -68,7 +73,7 @@ which the allowlist depends on, and so they can bind the privileged ports.
 ## Manual build
 
 ```bash
-go build -ldflags="-X kairo/internal/version.Version=0.3.2" -o kairo ./cmd/kairo
+go build -ldflags="-X kairo/internal/version.Version=0.4.0" -o kairo ./cmd/kairo
 ./kairo generate config configs
 ./kairo run --config configs/config.yaml
 ```
