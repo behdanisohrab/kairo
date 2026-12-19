@@ -536,6 +536,19 @@ func TestHTTPRouterForRestrictedDomains(t *testing.T) {
 		}
 	})
 
+	t.Run("spoofed X-Forwarded-For from public IP cannot bypass allowlist", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "http://example-blocked.com/test", nil)
+		req.RemoteAddr = "198.51.100.99:12345"
+		req.Header.Set("X-Forwarded-For", "127.0.0.1")
+		req.Header.Set("X-Real-IP", "127.0.0.1")
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, req)
+
+		if rr.Code != http.StatusForbidden {
+			t.Fatalf("status = %d, want 403 Forbidden (spoofed proxy header must be ignored)", rr.Code)
+		}
+	})
+
 	t.Run("allowlisted client proxies or attempts backend dial", func(t *testing.T) {
 		clientIP := net.ParseIP("198.51.100.50")
 		st.AddAllowed(clientIP)

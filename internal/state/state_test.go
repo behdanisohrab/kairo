@@ -317,10 +317,12 @@ func TestResolveTunnelAddr(t *testing.T) {
 		t.Errorf("ResolveTunnelAddr(ipv6only.com) = %q, want %q", addr6, "[2606:4700:4700::1111]:443")
 	}
 
-	// Unresolvable domain falls back to host:443
-	addrUnresolved := s.ResolveTunnelAddr("nonexistent.local")
-	if addrUnresolved != "nonexistent.local:443" {
-		t.Errorf("ResolveTunnelAddr(nonexistent.local) = %q, want %q", addrUnresolved, "nonexistent.local:443")
+	// Unresolvable or blocked-only domains must return empty string (no SSRF fallback)
+	if got := s.ResolveTunnelAddr("nonexistent.local"); got != "" {
+		t.Errorf("ResolveTunnelAddr(nonexistent.local) = %q, want empty string", got)
+	}
+	if got := s.ResolveTunnelAddrPort("169.254.169.254", "80"); got != "" {
+		t.Errorf("ResolveTunnelAddrPort(metadata) = %q, want empty string", got)
 	}
 }
 
@@ -375,4 +377,3 @@ func TestBatchDomainMethods(t *testing.T) {
 		t.Errorf("DirectCount = %d, want 1", s.DirectCount())
 	}
 }
-

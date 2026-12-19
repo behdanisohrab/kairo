@@ -447,8 +447,9 @@ func (s *State) DirectCount() int {
 
 // ResolveTunnelAddr resolves domain using the configured upstream resolver,
 // returning an IP:port address while ensuring it never loops back to the VPS IP
-// or loopback addresses. If resolution fails or returns no valid IP, it falls back
-// to domain:443.
+// or loopback/private/metadata addresses. If resolution fails or returns no
+// safe IP, it returns an empty string so callers never fall back to the OS
+// resolver and bypass SSRF filtering.
 func (s *State) ResolveTunnelAddr(domain string) string {
 	domain = config.NormalizeDomain(domain)
 	if domain == "" {
@@ -522,16 +523,21 @@ func (s *State) ResolveTunnelAddr(domain string) string {
 		return addr
 	}
 
-	return net.JoinHostPort(domain, "443")
+	// Never fall back to domain:443 - doing so bypasses blocked-IP filtering
+	// via the OS resolver (e.g. /etc/hosts or private DNS / cloud metadata).
+	return ""
 }
 
 // ResolveTunnelAddrPort resolves domain to its upstream IP and formats with custom port.
 func (s *State) ResolveTunnelAddrPort(domain, port string) string {
 	addr := s.ResolveTunnelAddr(domain)
+	if addr == "" {
+		return ""
+	}
 	if host, _, err := net.SplitHostPort(addr); err == nil {
 		return net.JoinHostPort(host, port)
 	}
-	return net.JoinHostPort(domain, port)
+	return ""
 }
 
 func (s *State) AddRestrictedBatch(domains []string) (added int, err error) {
