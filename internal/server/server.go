@@ -4,6 +4,7 @@
 package server
 
 import (
+	"context"
 	"crypto/tls"
 	"log/slog"
 	"net"
@@ -23,6 +24,8 @@ import (
 	"kairo/internal/state"
 )
 
+type proxyBackendKey struct{}
+
 // GetCertificate supplies the TLS certificate for DoT (and, via the SNI router,
 // for DoH/API). It matches tls.Config.GetCertificate.
 type GetCertificate func(*tls.ClientHelloInfo) (*tls.Certificate, error)
@@ -41,7 +44,8 @@ type Server struct {
 	start          time.Time
 	dnsLimiter     *rate.Limiter
 	apiLimiter     *rate.Limiter
-	userLimiters   sync.Map // map[int]*rate.Limiter per user ID, 0 = legacy admin (unlimited)
+	proxyTransport *http.Transport
+	userLimiters   sync.Map
 	forwardRulesMu sync.RWMutex
 	forwardRules   []database.DNSForwardRule
 }
@@ -54,6 +58,10 @@ func (s *Server) SetCfgPath(path string) {
 // New wires up a Server from a loaded config, policy state, metric registry and
 // a TLS certificate source. getCert may be nil, in which case DoT is disabled.
 func New(cfg *config.Config, st *state.State, version string, m *metrics.Metrics, getCert GetCertificate) *Server {
+	proxyDialer := &net.Dialer{
+		Timeout:   5 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
 	s := &Server{
 		cfg:        cfg,
 		st:         st,
@@ -63,6 +71,18 @@ func New(cfg *config.Config, st *state.State, version string, m *metrics.Metrics
 		start:      time.Now(),
 		dnsLimiter: rate.NewLimiter(rate.Limit(cfg.Rate.DNS), cfg.Rate.DNSBurst),
 		apiLimiter: rate.NewLimiter(rate.Limit(cfg.Rate.API), cfg.Rate.APIBurst),
+		proxyTransport: &http.Transport{
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				if backendAddr, ok := ctx.Value(proxyBackendKey{}).(string); ok && backendAddr != "" {
+					addr = backendAddr
+				}
+				return proxyDialer.DialContext(ctx, network, addr)
+			},
+			MaxIdleConns:          100,
+			MaxIdleConnsPerHost:   10,
+			IdleConnTimeout:       90 * time.Second,
+			ResponseHeaderTimeout: 30 * time.Second,
+		},
 	}
 	resolve.Configure(cfg.DNS.FastestRacing, cfg.DNS.ServeStale)
 	_ = s.ReloadDNSForwardRules()

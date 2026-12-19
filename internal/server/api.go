@@ -19,6 +19,7 @@ import (
 	"kairo/internal/fileutil"
 	"kairo/internal/netutil"
 	"kairo/internal/resolve"
+	"kairo/internal/sni"
 )
 
 // handleAPI routes authenticated /api/* requests. Supports both the legacy
@@ -1041,16 +1042,16 @@ func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
 		usageMap, _ = s.db.AllUsersTotalDataUsage()
 	}
 	type userJSON struct {
-		ID        int                      `json:"id"`
-		Username  string                   `json:"username"`
-		APIKey    string                   `json:"api_key"`
-		Role      string                   `json:"role"`
-		RateLimit int                      `json:"rate_limit"`
-		IpLimit   int                      `json:"ip_limit"`
-		DataLimit int64                    `json:"data_limit"`
-		BytesUsed int64                    `json:"bytes_used"`
-		CreatedAt time.Time                `json:"created_at"`
-		LastLogin *time.Time               `json:"last_login,omitempty"`
+		ID        int        `json:"id"`
+		Username  string     `json:"username"`
+		APIKey    string     `json:"api_key"`
+		Role      string     `json:"role"`
+		RateLimit int        `json:"rate_limit"`
+		IpLimit   int        `json:"ip_limit"`
+		DataLimit int64      `json:"data_limit"`
+		BytesUsed int64      `json:"bytes_used"`
+		CreatedAt time.Time  `json:"created_at"`
+		LastLogin *time.Time `json:"last_login,omitempty"`
 	}
 
 	var result []userJSON
@@ -1868,7 +1869,9 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	s.cfg.SNI = req.SNI
 	s.cfg.DNS = req.DNS
 	s.cfgMu.Unlock()
+
 	resolve.Configure(req.DNS.FastestRacing, req.DNS.ServeStale)
+	sni.Configure(req.SNI)
 
 	if s.cfgPath != "" {
 		if err := s.saveConfigLocked(req.SNI, req.DNS); err != nil {
