@@ -67,18 +67,7 @@ func (s *Server) httpRouter(next http.Handler) http.Handler {
 		// Check if this domain is a restricted domain
 		normHost := config.NormalizeDomain(host)
 		if s.st.IsRestricted(normHost) {
-			clientIP := netutil.ParseHostIP(r.RemoteAddr)
-			if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-				parts := strings.Split(xff, ",")
-				if ip := net.ParseIP(strings.TrimSpace(parts[0])); ip != nil {
-					clientIP = ip
-				}
-			} else if xrip := r.Header.Get("X-Real-IP"); xrip != "" {
-				if ip := net.ParseIP(strings.TrimSpace(xrip)); ip != nil {
-					clientIP = ip
-				}
-			}
-
+			clientIP := s.clientIP(r)
 			if !isAllowedForIP(s, clientIP) {
 				http.Error(w, "Forbidden: IP not allowlisted", http.StatusForbidden)
 				return
@@ -86,19 +75,24 @@ func (s *Server) httpRouter(next http.Handler) http.Handler {
 
 			// Proxy HTTP request to the upstream target on port 80
 			backendAddr := s.st.ResolveTunnelAddrPort(normHost, "80")
-			targetURL, _ := url.Parse("http://" + r.Host)
-			proxy := httputil.NewSingleHostReverseProxy(targetURL)
-			proxy.Transport = &http.Transport{
-				DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-					return net.DialTimeout(network, backendAddr, 5*time.Second)
-				},
-				ResponseHeaderTimeout: 30 * time.Second,
+			if backendAddr == "" {
+				slog.Warn("http proxy blocked: no safe upstream IP", "host", normHost)
+				http.Error(w, "Bad Gateway", http.StatusBadGateway)
+				return
 			}
+			targetURL, err := url.Parse("http://" + r.Host)
+			if err != nil {
+				http.Error(w, "Bad Request", http.StatusBadRequest)
+				return
+			}
+			proxy := httputil.NewSingleHostReverseProxy(targetURL)
+			proxy.Transport = s.proxyTransport
 			proxy.ErrorHandler = func(rw http.ResponseWriter, req *http.Request, err error) {
 				slog.Warn("http proxy error", "host", r.Host, "error", err)
 				http.Error(rw, "Bad Gateway", http.StatusBadGateway)
 			}
-			proxy.ServeHTTP(w, r)
+			reqWithBackend := r.WithContext(context.WithValue(r.Context(), proxyBackendKey{}, backendAddr))
+			proxy.ServeHTTP(w, reqWithBackend)
 			return
 		}
 

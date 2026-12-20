@@ -24,12 +24,43 @@ import (
 	"kairo/internal/state"
 )
 
+var (
+	liveSNI atomic.Pointer[config.SNIConfig]
+
+	copyBufPool = sync.Pool{
+		New: func() any {
+			buf := make([]byte, 32*1024)
+			return &buf
+		},
+	}
+)
+
+// Configure atomically updates the live SNI fragmentation settings without
+// racing active tunnel goroutines.
+func Configure(sniCfg config.SNIConfig) {
+	cp := sniCfg
+	liveSNI.Store(&cp)
+}
+
+func currentSNIConfig(cfg *config.Config) config.SNIConfig {
+	if p := liveSNI.Load(); p != nil {
+		return *p
+	}
+	if cfg != nil {
+		return cfg.SNI
+	}
+	return config.SNIConfig{}
+}
+
 // Start runs the SNI router on cfg.Listen.HTTPS, serving the given HTTP handler
 // for our own hostname and tunnelling everything else to allowlisted clients.
 // getCert supplies the certificate for the host SNI; it may be nil, in which
 // case TLS termination is skipped and host SNI must go to host_backend instead.
 // db is optional; when non-nil, device tracking is enabled.
 func Start(cfg *config.Config, st *state.State, m *metrics.Metrics, handler http.Handler, getCert func(*tls.ClientHelloInfo) (*tls.Certificate, error), db *database.DB) {
+	if cfg != nil {
+		Configure(cfg.SNI)
+	}
 	ln, err := net.Listen("tcp", cfg.Listen.HTTPS)
 	if err != nil {
 		slog.Error("SNI router listen", "addr", cfg.Listen.HTTPS, "error", err)
@@ -256,6 +287,8 @@ func tunnel(clientConn net.Conn, src io.Reader, peeked io.Reader, backendAddr st
 		_ = tc.SetKeepAlivePeriod(30 * time.Second)
 	}
 
+	sniCfg := currentSNIConfig(cfg)
+
 	var upBytes, downBytes atomic.Int64
 	doneUp := make(chan struct{})
 	doneDown := make(chan struct{})
@@ -267,10 +300,10 @@ func tunnel(clientConn net.Conn, src io.Reader, peeked io.Reader, backendAddr st
 		if peeked != nil {
 			var n int64
 			var err error
-			if cfg != nil && cfg.SNI.EnableFragmentation && cfg.SNI.FragmentSize > 0 {
+			if sniCfg.EnableFragmentation && sniCfg.FragmentSize > 0 {
 				data, readErr := io.ReadAll(peeked)
 				if readErr == nil && len(data) > 0 {
-					err = sendFragmented(backend, data, cfg.SNI.FragmentSize, cfg.SNI.FragmentDelayMs)
+					err = sendFragmented(backend, data, sniCfg.FragmentSize, sniCfg.FragmentDelayMs)
 					n = int64(len(data))
 				}
 			} else {
@@ -284,7 +317,9 @@ func tunnel(clientConn net.Conn, src io.Reader, peeked io.Reader, backendAddr st
 				return
 			}
 		}
-		n, err := io.Copy(backend, src)
+		bufPtr := copyBufPool.Get().(*[]byte)
+		n, err := io.CopyBuffer(backend, src, *bufPtr)
+		copyBufPool.Put(bufPtr)
 		totalUp += n
 		upBytes.Store(totalUp)
 		if err != nil {
@@ -302,7 +337,9 @@ func tunnel(clientConn net.Conn, src io.Reader, peeked io.Reader, backendAddr st
 	// Downstream: backend -> client
 	go func() {
 		defer close(doneDown)
-		n, _ := io.Copy(clientConn, backend)
+		bufPtr := copyBufPool.Get().(*[]byte)
+		n, _ := io.CopyBuffer(clientConn, backend, *bufPtr)
+		copyBufPool.Put(bufPtr)
 		downBytes.Store(n)
 		if tc, ok := clientConn.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
@@ -388,12 +425,15 @@ func readClientHello(reader io.Reader) (*tls.ClientHelloInfo, error) {
 			return nil, nil
 		},
 	}
-	_ = tls.Server(readOnlyConn{reader: reader}, tlsConfig).Handshake()
+	err := tls.Server(readOnlyConn{reader: reader}, tlsConfig).Handshake()
 	select {
 	case hello := <-ch:
 		return hello, nil
-	case <-time.After(5 * time.Second):
-		return nil, fmt.Errorf("timeout waiting for ClientHello")
+	default:
+		if err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("failed to read ClientHello")
 	}
 }
 

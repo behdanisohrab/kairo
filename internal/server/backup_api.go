@@ -15,6 +15,7 @@ import (
 	"kairo/internal/backup"
 	"kairo/internal/config"
 	"kairo/internal/resolve"
+	"kairo/internal/sni"
 )
 
 // maxBackupUpload caps .kbk uploads; connection_logs can make backups large,
@@ -191,6 +192,8 @@ func (s *Server) applyBackupSettings(cfgYAML string) error {
 	s.cfg.SNI = sniCfg
 	s.cfg.DNS = partial.DNS
 	s.cfgMu.Unlock()
+	sni.Configure(sniCfg)
+	resolve.Configure(partial.DNS.FastestRacing, partial.DNS.ServeStale)
 
 	if s.cfgPath != "" {
 		if err := s.saveConfigLocked(sniCfg, partial.DNS); err != nil {
