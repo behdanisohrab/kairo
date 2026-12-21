@@ -142,15 +142,9 @@ func handleConn(cfg *config.Config, st *state.State, m *metrics.Metrics, clientC
 	if peerIP != nil && (peerIP.IsLoopback() || (cfg.VPSIP != "" && peerIP.String() == cfg.VPSIP) || (cfg.VPSIPv6 != "" && peerIP.String() == cfg.VPSIPv6)) {
 		// allowed
 	} else if !st.IsAllowedIP(peerIP) {
-		allowed := false
-		if db != nil && peerIP != nil {
-			allowed, _ = db.IsIPAllowlistedAny(peerIP.String())
-		}
-		if !allowed {
-			recordSNI(m, "rejected")
-			slog.Info("SNI connection rejected: not allowlisted", "peer", peerIP, "sni", sniName)
-			return
-		}
+		recordSNI(m, "rejected")
+		slog.Info("SNI connection rejected: not allowlisted", "peer", peerIP, "sni", sniName)
+		return
 	}
 
 	recordSNI(m, "tunneled")

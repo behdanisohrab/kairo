@@ -42,12 +42,9 @@ func (s *Server) serveDNS(w dns.ResponseWriter, req *dns.Msg) {
 	_ = w.WriteMsg(resp)
 }
 
-// processQuery is the whole point of this binary. Restricted domain plus an
-// allowlisted client: answer with our own IP and silence IPv6 so the traffic
-// is forced over the SNI router — unless the name is marked direct, in which
-// case upstream records pass through untouched because its tunnel leg is
-// defeated by external filtering. Everyone else gets the upstream answer, so
-// an unallowlisted client still resolves normally and simply is not routed.
+// isAllowedForIP checks the in-memory allowlist cache without hitting SQLite
+// on the DNS/HTTP hot path; state.State is kept in sync with the database on
+// startup and on every mutation.
 func isAllowedForIP(s *Server, ip net.IP) bool {
 	if ip == nil {
 		return false
@@ -61,15 +58,7 @@ func isAllowedForIP(s *Server, ip net.IP) bool {
 	if s.cfg.VPSIPv6 != "" && ip.String() == s.cfg.VPSIPv6 {
 		return true
 	}
-	if s.st.IsAllowedIP(ip) {
-		return true
-	}
-	if s.db != nil {
-		if ok, _ := s.db.IsIPAllowlistedAny(ip.String()); ok {
-			return true
-		}
-	}
-	return false
+	return s.st.IsAllowedIP(ip)
 }
 
 func makeReplyWithEdns(req *dns.Msg) *dns.Msg {

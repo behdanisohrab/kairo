@@ -2,6 +2,8 @@ package backup
 
 import (
 	"bytes"
+	"compress/gzip"
+	"encoding/json"
 	"errors"
 	"path/filepath"
 	"testing"
@@ -70,6 +72,52 @@ func TestOpenWrongPassword(t *testing.T) {
 	}
 	if _, err := Open([]byte("wrong password"), data); !errors.Is(err, ErrWrongPassword) {
 		t.Fatalf("want ErrWrongPassword, got %v", err)
+	}
+}
+
+func TestOpenTamperedHeaderRejected(t *testing.T) {
+	data, err := Seal([]byte("correct password"), sampleBundle())
+	if err != nil {
+		t.Fatalf("seal: %v", err)
+	}
+	// Flip a bit in the salt (part of the authenticated header AAD).
+	tampered := append([]byte(nil), data...)
+	tampered[len(formatMagic)] ^= 0x01
+	if _, err := Open([]byte("correct password"), tampered); !errors.Is(err, ErrWrongPassword) {
+		t.Fatalf("want ErrWrongPassword for tampered header, got %v", err)
+	}
+}
+
+func TestOpenLegacyV1Backup(t *testing.T) {
+	orig := sampleBundle()
+	payload, err := json.Marshal(orig)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var compressed bytes.Buffer
+	zw := gzip.NewWriter(&compressed)
+	_, _ = zw.Write(payload)
+	_ = zw.Close()
+
+	salt := bytes.Repeat([]byte{0x11}, saltLen)
+	nonce := bytes.Repeat([]byte{0x22}, nonceLen)
+	// Simulate a legacy v1 backup created on a 2-CPU host (threads=2, nil AAD).
+	gcm, err := newGCM(deriveKey([]byte("legacy-pass"), salt, 2))
+	if err != nil {
+		t.Fatalf("newGCM: %v", err)
+	}
+	var legacy []byte
+	legacy = append(legacy, legacyFormatMagic...)
+	legacy = append(legacy, salt...)
+	legacy = append(legacy, nonce...)
+	legacy = gcm.Seal(legacy, nonce, compressed.Bytes(), nil)
+
+	got, err := Open([]byte("legacy-pass"), legacy)
+	if err != nil {
+		t.Fatalf("open legacy v1 backup: %v", err)
+	}
+	if got.KairoVersion != orig.KairoVersion || len(got.Domains) != len(orig.Domains) {
+		t.Fatalf("legacy bundle mismatch: %+v", got)
 	}
 }
 

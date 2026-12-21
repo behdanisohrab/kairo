@@ -13,7 +13,10 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	"golang.org/x/sync/singleflight"
 )
+
+const numCacheShards = 32
 
 type cacheEntry struct {
 	msg       *dns.Msg
@@ -23,26 +26,49 @@ type cacheEntry struct {
 	origTTL   uint32
 }
 
-// DNSCache implements a concurrent in-memory DNS cache supporting RFC 8767 Serve-Stale.
-type DNSCache struct {
+type cacheShard struct {
 	mu      sync.RWMutex
 	entries map[string]*cacheEntry
 	maxSize int
 }
 
-// NewDNSCache constructs a cache bounded to maxSize entries.
+// DNSCache implements a sharded, concurrent in-memory DNS cache supporting
+// RFC 8767 Serve-Stale.
+type DNSCache struct {
+	shards [numCacheShards]cacheShard
+}
+
+// NewDNSCache constructs a sharded cache bounded to approximately maxSize entries.
 func NewDNSCache(maxSize int) *DNSCache {
 	if maxSize <= 0 {
 		maxSize = 20000
 	}
-	return &DNSCache{
-		entries: make(map[string]*cacheEntry),
-		maxSize: maxSize,
+	shardMax := (maxSize + numCacheShards - 1) / numCacheShards
+	if shardMax < 1 {
+		shardMax = 1
 	}
+	c := &DNSCache{}
+	for i := range c.shards {
+		c.shards[i] = cacheShard{
+			entries: make(map[string]*cacheEntry),
+			maxSize: shardMax,
+		}
+	}
+	return c
 }
 
 func cacheKey(q dns.Question) string {
 	return fmt.Sprintf("%d:%d:%s", q.Qtype, q.Qclass, strings.ToLower(q.Name))
+}
+
+func (c *DNSCache) shardFor(key string) *cacheShard {
+	// Inline FNV-1a 32-bit hash (allocation-free).
+	var h uint32 = 2166136261
+	for i := 0; i < len(key); i++ {
+		h ^= uint32(key[i])
+		h *= 16777619
+	}
+	return &c.shards[h&(numCacheShards-1)]
 }
 
 // Get returns (reply, hit, isStale). When a fresh entry exists, hit is true.
@@ -53,11 +79,12 @@ func (c *DNSCache) Get(req *dns.Msg) (resp *dns.Msg, hit bool, isStale bool) {
 	}
 	key := cacheKey(req.Question[0])
 	now := time.Now()
+	sh := c.shardFor(key)
 
-	c.mu.RLock()
-	entry, ok := c.entries[key]
+	sh.mu.RLock()
+	entry, ok := sh.entries[key]
 	if !ok {
-		c.mu.RUnlock()
+		sh.mu.RUnlock()
 		return nil, false, false
 	}
 
@@ -66,7 +93,7 @@ func (c *DNSCache) Get(req *dns.Msg) (resp *dns.Msg, hit bool, isStale bool) {
 		reply.Id = req.Id
 		elapsed := uint32(now.Sub(entry.cachedAt).Seconds())
 		adjustTTL(reply, elapsed, entry.origTTL)
-		c.mu.RUnlock()
+		sh.mu.RUnlock()
 		return reply, true, false
 	}
 
@@ -74,11 +101,11 @@ func (c *DNSCache) Get(req *dns.Msg) (resp *dns.Msg, hit bool, isStale bool) {
 		reply := entry.msg.Copy()
 		reply.Id = req.Id
 		adjustTTL(reply, 0, 10) // Short TTL for stale answers
-		c.mu.RUnlock()
+		sh.mu.RUnlock()
 		return reply, false, true
 	}
 
-	c.mu.RUnlock()
+	sh.mu.RUnlock()
 	return nil, false, false
 }
 
@@ -114,26 +141,62 @@ func (c *DNSCache) Put(req *dns.Msg, resp *dns.Msg, minTTL, maxTTL uint32, stale
 		origTTL:   ttl,
 	}
 
-	c.mu.Lock()
-	if len(c.entries) >= c.maxSize {
-		for k, v := range c.entries {
+	sh := c.shardFor(key)
+	sh.mu.Lock()
+	if len(sh.entries) >= sh.maxSize {
+		// 1. Purge entries past their stale window.
+		for k, v := range sh.entries {
 			if now.After(v.staleAt) {
-				delete(c.entries, k)
+				delete(sh.entries, k)
 			}
 		}
-		if len(c.entries) >= c.maxSize {
-			c.entries = make(map[string]*cacheEntry)
+		// 2. If still full, purge expired entries (even within stale window).
+		if len(sh.entries) >= sh.maxSize {
+			for k, v := range sh.entries {
+				if now.After(v.expiresAt) {
+					delete(sh.entries, k)
+				}
+			}
+		}
+		// 3. If still full, evict ~10% of the shard instead of wiping the whole cache.
+		if len(sh.entries) >= sh.maxSize {
+			toEvict := sh.maxSize / 10
+			if toEvict < 1 {
+				toEvict = 1
+			}
+			for k := range sh.entries {
+				delete(sh.entries, k)
+				toEvict--
+				if toEvict <= 0 {
+					break
+				}
+			}
 		}
 	}
-	c.entries[key] = entry
-	c.mu.Unlock()
+	sh.entries[key] = entry
+	sh.mu.Unlock()
 }
 
 // Flush clears all entries from the cache.
 func (c *DNSCache) Flush() {
-	c.mu.Lock()
-	c.entries = make(map[string]*cacheEntry)
-	c.mu.Unlock()
+	for i := range c.shards {
+		sh := &c.shards[i]
+		sh.mu.Lock()
+		sh.entries = make(map[string]*cacheEntry)
+		sh.mu.Unlock()
+	}
+}
+
+// Len returns the current number of cached entries across all shards.
+func (c *DNSCache) Len() int {
+	total := 0
+	for i := range c.shards {
+		sh := &c.shards[i]
+		sh.mu.RLock()
+		total += len(sh.entries)
+		sh.mu.RUnlock()
+	}
+	return total
 }
 
 func adjustTTL(m *dns.Msg, elapsed uint32, defaultTTL uint32) {
@@ -155,9 +218,13 @@ func adjustTTL(m *dns.Msg, elapsed uint32, defaultTTL uint32) {
 	adjust(m.Extra)
 }
 
-var globalCache = NewDNSCache(20000)
-
 var (
+	globalCache   = NewDNSCache(20000)
+	exchangeGroup singleflight.Group
+
+	udpClient = &dns.Client{Net: "udp", Timeout: 2 * time.Second}
+	tcpClient = &dns.Client{Net: "tcp", Timeout: 2 * time.Second}
+
 	fastestRacing atomic.Bool
 	serveStale    atomic.Bool
 )
@@ -180,7 +247,8 @@ func FlushCache() {
 }
 
 // Exchange asks upstreams concurrently (fastest racing) and falls back to
-// RFC 8767 Serve-Stale cached answers if all upstreams fail.
+// RFC 8767 Serve-Stale cached answers if all upstreams fail. Concurrent misses
+// for the same question and upstream set are coalesced via singleflight.
 func Exchange(req *dns.Msg, upstreams []string) (*dns.Msg, error) {
 	if len(upstreams) == 0 {
 		return nil, fmt.Errorf("no upstreams configured")
@@ -198,34 +266,51 @@ func Exchange(req *dns.Msg, upstreams []string) (*dns.Msg, error) {
 		return reply, nil
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
-	defer cancel()
+	doQuery := func() (*dns.Msg, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+		defer cancel()
 
-	var resp *dns.Msg
-	var err error
-	if fastestRacing.Load() {
-		resp, err = ExchangeRacing(ctx, req, upstreams)
-	} else {
-		for _, up := range upstreams {
-			resp, err = queryUpstreamWithContext(ctx, req, up)
-			if err == nil && resp != nil {
-				break
+		var resp *dns.Msg
+		var err error
+		if fastestRacing.Load() {
+			resp, err = ExchangeRacing(ctx, req, upstreams)
+		} else {
+			for _, up := range upstreams {
+				resp, err = queryUpstreamWithContext(ctx, req, up)
+				if err == nil && resp != nil {
+					break
+				}
 			}
 		}
-	}
-	if err == nil && resp != nil {
-		globalCache.Put(req, resp, 10, 86400, 60*time.Second)
-		return resp, nil
-	}
-
-	// Serve-Stale fallback (RFC 8767)
-	if serveStale.Load() {
-		if reply, _, isStale := globalCache.Get(req); isStale {
-			return reply, nil
+		if err == nil && resp != nil {
+			globalCache.Put(req, resp, 10, 86400, 60*time.Second)
+			return resp, nil
 		}
+
+		// Serve-Stale fallback (RFC 8767)
+		if serveStale.Load() {
+			if reply, _, isStale := globalCache.Get(req); isStale {
+				return reply, nil
+			}
+		}
+
+		return nil, err
 	}
 
-	return nil, err
+	if len(req.Question) == 0 {
+		return doQuery()
+	}
+
+	sfKey := cacheKey(req.Question[0]) + "|" + strings.Join(upstreams, ",")
+	v, err, _ := exchangeGroup.Do(sfKey, func() (any, error) {
+		return doQuery()
+	})
+	if err != nil {
+		return nil, err
+	}
+	reply := v.(*dns.Msg).Copy()
+	reply.Id = req.Id
+	return reply, nil
 }
 
 // ExchangeRacing queries all upstreams concurrently and returns the first
@@ -287,16 +372,14 @@ func queryUpstreamWithContext(ctx context.Context, req *dns.Msg, upstream string
 		qReq = req.Copy()
 		qReq.SetEdns0(1232, false)
 	}
-	udp := &dns.Client{Net: "udp", Timeout: 2 * time.Second}
-	resp, _, err := udp.ExchangeContext(ctx, qReq, upstream)
+	resp, _, err := udpClient.ExchangeContext(ctx, qReq, upstream)
 	if err == nil && resp != nil && !resp.Truncated {
 		return resp, nil
 	}
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	tcp := &dns.Client{Net: "tcp", Timeout: 2 * time.Second}
-	resp, _, err = tcp.ExchangeContext(ctx, qReq, upstream)
+	resp, _, err = tcpClient.ExchangeContext(ctx, qReq, upstream)
 	if err == nil && resp != nil {
 		return resp, nil
 	}
