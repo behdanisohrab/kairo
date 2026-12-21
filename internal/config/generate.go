@@ -17,6 +17,7 @@ func GenerateConfigs(args []string) error {
 	if len(args) == 0 {
 		return fmt.Errorf("usage: kairo generate config [dir]")
 	}
+
 	if args[0] != "config" {
 		return fmt.Errorf("unknown generate kind %q (only 'config' is supported)", args[0])
 	}
@@ -25,9 +26,11 @@ func GenerateConfigs(args []string) error {
 	if len(args) > 1 {
 		dir = args[1]
 	}
+
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("create %s: %w", dir, err)
 	}
+
 	dataDir := filepath.Join(dir, "data")
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
 		return fmt.Errorf("create %s: %w", dataDir, err)
@@ -39,10 +42,12 @@ func GenerateConfigs(args []string) error {
 		filepath.Join("data", "domain.txt"):  "# Domains whose addresses should be allowlisted. Run 'kairo gen-ips' after editing.\n",
 		filepath.Join("data", "direct.txt"):  "# Restricted domains answered with real upstream IPs instead of the tunnel.\n# Use for names whose connection is killed mid-tunnel by external filtering.\n",
 	}
+
 	key, err := newAPIKey()
 	if err != nil {
 		return fmt.Errorf("generate api key: %w", err)
 	}
+
 	files["config.yaml"] = string(defaultConfigYAML(key))
 	for name, content := range files {
 		path := filepath.Join(dir, name)
@@ -53,6 +58,7 @@ func GenerateConfigs(args []string) error {
 
 	fmt.Printf("wrote %s and the policy files under %s\n", filepath.Join(dir, "config.yaml"), dataDir)
 	fmt.Println("edit config.yaml (host, vps_ip, acme.email), then run: kairo run")
+
 	return nil
 }
 
@@ -96,6 +102,7 @@ func defaultConfigYAML(apiKey string) []byte {
 		},
 	}
 	b, _ := yaml.Marshal(cfg)
+
 	return b
 }
 
@@ -106,5 +113,6 @@ func newAPIKey() (string, error) {
 	if _, err := rand.Read(buf); err != nil {
 		return "", err
 	}
+
 	return hex.EncodeToString(buf), nil
 }

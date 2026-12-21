@@ -16,24 +16,32 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"runtime"
 
 	"golang.org/x/crypto/argon2"
 )
 
 const (
-	// formatMagic identifies a .kbk file. Future format revisions bump the
-	// trailing digit and must still be rejected gracefully by older binaries.
-	formatMagic = "KAIROBK1"
+	// formatMagic identifies a v2 .kbk file: fixed Argon2id parallelism (4)
+	// and header authenticated as AES-GCM AAD.
+	formatMagic = "KAIROBK2"
+	// legacyFormatMagic identifies v1 .kbk files created before Argon2id
+	// parallelism was fixed and AAD was added. Kept readable for migration.
+	legacyFormatMagic = "KAIROBK1"
 
 	saltLen  = 16
 	nonceLen = 12
 	keyLen   = 32
 
-	// Argon2id parameters. 64 MiB keeps derivation under ~100ms on typical
-	// VPS hardware while staying expensive to brute-force.
-	argonTime   = 1
-	argonMemory = 64 * 1024 // KiB
+	// Argon2id parameters. Fixed parallelism ensures backups remain portable
+	// across machines with different CPU counts. 64 MiB keeps derivation under
+	// ~100ms on typical VPS hardware while staying expensive to brute-force.
+	argonTime    = 1
+	argonMemory  = 64 * 1024 // KiB
+	argonThreads = 4
+
+	// maxDecompressedSize caps gzip decompression to prevent zip bombs from
+	// exhausting server memory during preview or restore.
+	maxDecompressedSize = 512 << 20 // 512 MiB
 )
 
 var (
@@ -45,19 +53,12 @@ var (
 )
 
 // deriveKey stretches the passphrase into a 256-bit AES key with Argon2id.
-func deriveKey(password, salt []byte) []byte {
-	threads := runtime.NumCPU()
-	if threads > 4 {
-		threads = 4
-	}
-	if threads < 1 {
-		threads = 1
-	}
-	return argon2.IDKey(password, salt, argonTime, argonMemory, uint8(threads), keyLen)
+func deriveKey(password, salt []byte, threads uint8) []byte {
+	return argon2.IDKey(password, salt, argonTime, argonMemory, threads, keyLen)
 }
 
 // Seal serializes, compresses and encrypts the bundle into the wire format:
-// magic | salt | nonce | AES-256-GCM(gzip(JSON bundle)).
+// magic | salt | nonce | AES-256-GCM(gzip(JSON bundle), aad=header).
 func Seal(password []byte, b *Bundle) ([]byte, error) {
 	payload, err := json.Marshal(b)
 	if err != nil {
@@ -65,10 +66,12 @@ func Seal(password []byte, b *Bundle) ([]byte, error) {
 	}
 
 	var compressed bytes.Buffer
+
 	zw := gzip.NewWriter(&compressed)
 	if _, err := zw.Write(payload); err != nil {
 		return nil, fmt.Errorf("compress bundle: %w", err)
 	}
+
 	if err := zw.Close(); err != nil {
 		return nil, fmt.Errorf("compress bundle: %w", err)
 	}
@@ -77,57 +80,105 @@ func Seal(password []byte, b *Bundle) ([]byte, error) {
 	if _, err := rand.Read(salt); err != nil {
 		return nil, fmt.Errorf("generate salt: %w", err)
 	}
+
 	nonce := make([]byte, nonceLen)
 	if _, err := rand.Read(nonce); err != nil {
 		return nil, fmt.Errorf("generate nonce: %w", err)
 	}
 
-	gcm, err := newGCM(deriveKey(password, salt))
+	gcm, err := newGCM(deriveKey(password, salt, argonThreads))
 	if err != nil {
 		return nil, err
 	}
 
-	out := make([]byte, 0, len(formatMagic)+saltLen+nonceLen+compressed.Len()+gcm.Overhead())
+	headerLen := len(formatMagic) + saltLen + nonceLen
+	out := make([]byte, 0, headerLen+compressed.Len()+gcm.Overhead())
 	out = append(out, formatMagic...)
 	out = append(out, salt...)
 	out = append(out, nonce...)
-	return gcm.Seal(out, nonce, compressed.Bytes(), nil), nil
+	header := out[:headerLen]
+
+	return gcm.Seal(out, nonce, compressed.Bytes(), header), nil
 }
 
 // Open decrypts and validates a .kbk payload into a Bundle. A wrong password
 // and a corrupted file are indistinguishable by design (authenticated
-// encryption); both yield ErrWrongPassword.
-func Open(password []byte, data []byte) (*Bundle, error) {
-	header := len(formatMagic) + saltLen + nonceLen
-	if len(data) < header || !bytes.Equal(data[:len(formatMagic)], []byte(formatMagic)) {
+// encryption); both yield ErrWrongPassword. Supports both v2 and legacy v1
+// .kbk files.
+func Open(password, data []byte) (*Bundle, error) {
+	headerLen := len(formatMagic) + saltLen + nonceLen
+	if len(data) < headerLen {
 		return nil, ErrInvalidFormat
 	}
 
-	salt := data[len(formatMagic):len(formatMagic)+saltLen]
-	nonce := data[len(formatMagic)+saltLen : header]
-	gcm, err := newGCM(deriveKey(password, salt))
-	if err != nil {
-		return nil, err
+	magic := data[:len(formatMagic)]
+	isV2 := bytes.Equal(magic, []byte(formatMagic))
+
+	isV1 := bytes.Equal(magic, []byte(legacyFormatMagic))
+	if !isV2 && !isV1 {
+		return nil, ErrInvalidFormat
 	}
 
-	compressed, err := gcm.Open(nil, nonce, data[header:], nil)
-	if err != nil {
-		return nil, ErrWrongPassword
+	salt := data[len(formatMagic) : len(formatMagic)+saltLen]
+	nonce := data[len(formatMagic)+saltLen : headerLen]
+	ciphertext := data[headerLen:]
+
+	var compressed []byte
+
+	if isV2 {
+		gcm, err := newGCM(deriveKey(password, salt, argonThreads))
+		if err != nil {
+			return nil, err
+		}
+
+		compressed, err = gcm.Open(nil, nonce, ciphertext, data[:headerLen])
+		if err != nil {
+			return nil, ErrWrongPassword
+		}
+	} else {
+		// Legacy v1 files derived parallelism from runtime.NumCPU() (clamped 1..4)
+		// and passed nil AAD. Try 4 first, then 1..3 for cross-host compatibility.
+		var decrypted []byte
+
+		for _, threads := range []uint8{4, 1, 2, 3} {
+			gcm, err := newGCM(deriveKey(password, salt, threads))
+			if err != nil {
+				return nil, err
+			}
+
+			if pt, err := gcm.Open(nil, nonce, ciphertext, nil); err == nil {
+				decrypted = pt
+				break
+			}
+		}
+
+		if decrypted == nil {
+			return nil, ErrWrongPassword
+		}
+
+		compressed = decrypted
 	}
 
 	zr, err := gzip.NewReader(bytes.NewReader(compressed))
 	if err != nil {
 		return nil, fmt.Errorf("decompress bundle: %w", err)
 	}
-	payload, err := io.ReadAll(zr)
+	defer zr.Close()
+
+	payload, err := io.ReadAll(io.LimitReader(zr, maxDecompressedSize+1))
 	if err != nil {
 		return nil, fmt.Errorf("decompress bundle: %w", err)
+	}
+
+	if len(payload) > maxDecompressedSize {
+		return nil, fmt.Errorf("decompress bundle: payload exceeds %d bytes limit", maxDecompressedSize)
 	}
 
 	var b Bundle
 	if err := json.Unmarshal(payload, &b); err != nil {
 		return nil, fmt.Errorf("decode bundle: %w", err)
 	}
+
 	return &b, nil
 }
 
@@ -137,9 +188,11 @@ func newGCM(key []byte) (cipher.AEAD, error) {
 	if err != nil {
 		return nil, fmt.Errorf("init cipher: %w", err)
 	}
+
 	gcm, err := cipher.NewGCM(block)
 	if err != nil {
 		return nil, fmt.Errorf("init gcm: %w", err)
 	}
+
 	return gcm, nil
 }

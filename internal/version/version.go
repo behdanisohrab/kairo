@@ -14,5 +14,6 @@ func read() string {
 	if v := os.Getenv(envKey); v != "" {
 		return v
 	}
+
 	return "dev"
 }

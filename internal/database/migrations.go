@@ -24,7 +24,9 @@ type Migration struct {
 
 func txTableExists(tx *sql.Tx, tableName string) (bool, error) {
 	var count int
+
 	err := tx.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?`, tableName).Scan(&count)
+
 	return count > 0, err
 }
 
@@ -34,18 +36,23 @@ func txColumnExists(tx *sql.Tx, tableName, columnName string) (bool, error) {
 		return false, err
 	}
 	defer rows.Close()
+
 	for rows.Next() {
-		var cid int
-		var name, ctype string
-		var notnull, pk int
-		var dfltValue sql.NullString
+		var (
+			cid         int
+			name, ctype string
+			notnull, pk int
+			dfltValue   sql.NullString
+		)
 		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dfltValue, &pk); err != nil {
 			return false, err
 		}
+
 		if strings.EqualFold(name, columnName) {
 			return true, nil
 		}
 	}
+
 	return false, rows.Err()
 }
 
@@ -58,6 +65,7 @@ func (db *DB) ensureMigrationTable() error {
 			applied_at DATETIME NOT NULL
 		)
 	`)
+
 	return err
 }
 
@@ -66,6 +74,7 @@ func (db *DB) AppliedMigrations() ([]MigrationRecord, error) {
 	if err := db.ensureMigrationTable(); err != nil {
 		return nil, err
 	}
+
 	rows, err := db.conn.Query(`SELECT version, name, applied_at FROM schema_migrations ORDER BY version ASC`)
 	if err != nil {
 		return nil, err
@@ -73,13 +82,16 @@ func (db *DB) AppliedMigrations() ([]MigrationRecord, error) {
 	defer rows.Close()
 
 	var list []MigrationRecord
+
 	for rows.Next() {
 		var r MigrationRecord
 		if err := rows.Scan(&r.Version, &r.Name, &r.AppliedAt); err != nil {
 			return nil, err
 		}
+
 		list = append(list, r)
 	}
+
 	return list, rows.Err()
 }
 
@@ -152,6 +164,7 @@ func (db *DB) getMigrations() []Migration {
 						return fmt.Errorf("exec initial schema query: %w", err)
 					}
 				}
+
 				return nil
 			},
 		},
@@ -163,16 +176,21 @@ func (db *DB) getMigrations() []Migration {
 				if err != nil {
 					return fmt.Errorf("check devices table: %w", err)
 				}
+
 				if !exists {
 					return nil
 				}
+
 				slog.Info("migrating away legacy device tracking")
+
 				if _, err := tx.Exec(`DROP TABLE IF EXISTS connection_logs`); err != nil {
 					return fmt.Errorf("drop legacy connection_logs: %w", err)
 				}
+
 				if _, err := tx.Exec(`DROP TABLE IF EXISTS devices`); err != nil {
 					return fmt.Errorf("drop legacy devices: %w", err)
 				}
+
 				if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS connection_logs (
 					id             INTEGER PRIMARY KEY AUTOINCREMENT,
 					ip             TEXT NOT NULL,
@@ -184,9 +202,11 @@ func (db *DB) getMigrations() []Migration {
 				)`); err != nil {
 					return fmt.Errorf("recreate connection_logs: %w", err)
 				}
+
 				if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_connection_logs_created ON connection_logs(created_at)`); err != nil {
 					return fmt.Errorf("index connection_logs: %w", err)
 				}
+
 				return nil
 			},
 		},
@@ -207,13 +227,16 @@ func (db *DB) getMigrations() []Migration {
 					if err != nil {
 						return fmt.Errorf("inspect users.%s: %w", col.name, err)
 					}
+
 					if has {
 						continue
 					}
+
 					if _, err := tx.Exec(col.ddl); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 						return fmt.Errorf("add column users.%s: %w", col.name, err)
 					}
 				}
+
 				return nil
 			},
 		},
@@ -233,13 +256,16 @@ func (db *DB) getMigrations() []Migration {
 					if err != nil {
 						return fmt.Errorf("inspect connection_logs.%s: %w", col.name, err)
 					}
+
 					if has {
 						continue
 					}
+
 					if _, err := tx.Exec(col.ddl); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 						return fmt.Errorf("add column connection_logs.%s: %w", col.name, err)
 					}
 				}
+
 				return nil
 			},
 		},
@@ -256,9 +282,11 @@ func (db *DB) getMigrations() []Migration {
 				)`); err != nil {
 					return fmt.Errorf("create dns_forward_rules: %w", err)
 				}
+
 				if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_dns_forward_rules_pattern ON dns_forward_rules(pattern)`); err != nil {
 					return err
 				}
+
 				return nil
 			},
 		},
@@ -270,6 +298,7 @@ func (db *DB) getMigrations() []Migration {
 				if err != nil {
 					slog.Debug("cleanup loopback connection logs", "err", err)
 				}
+
 				return nil
 			},
 		},
@@ -285,10 +314,12 @@ func (db *DB) Migrate() error {
 	}
 
 	appliedMap := make(map[int]bool)
+
 	applied, err := db.AppliedMigrations()
 	if err != nil {
 		return fmt.Errorf("query applied migrations: %w", err)
 	}
+
 	for _, a := range applied {
 		appliedMap[a.Version] = true
 	}
@@ -324,6 +355,7 @@ func (db *DB) Migrate() error {
 		}
 
 		newlyApplied++
+
 		slog.Info("database migration applied", "version", m.Version, "name", m.Name)
 	}
 

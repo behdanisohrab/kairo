@@ -1,26 +1,28 @@
 package sni
 
 import (
+	"context"
 	"crypto/tls"
 	"io"
+	"kairo/internal/config"
+	"kairo/internal/state"
 	"net"
 	"net/http"
 	"net/url"
 	"testing"
 	"time"
-
-	"kairo/internal/config"
-	"kairo/internal/state"
 )
 
 func TestTunnelToReleaseAssets(t *testing.T) {
 	// Create a state with default upstreams
 	cfg := config.DefaultConfig()
 	cfg.VPSIP = "127.0.0.1"
+
 	st, err := state.NewState(cfg)
 	if err != nil {
 		t.Fatalf("NewState: %v", err)
 	}
+
 	st.AddAllowed(net.ParseIP("127.0.0.1"))
 
 	// Start a local listener pretending to be Kairo on a random port
@@ -36,6 +38,7 @@ func TestTunnelToReleaseAssets(t *testing.T) {
 			if err != nil {
 				return
 			}
+
 			go handleConn(cfg, st, nil, conn, nil, nil, nil)
 		}
 	}()
@@ -52,11 +55,14 @@ func TestTunnelToReleaseAssets(t *testing.T) {
 	}
 
 	transport := &http.Transport{
-		DialTLS: func(network, addr string) (net.Conn, error) {
-			rawConn, err := net.DialTimeout("tcp", proxyAddr, 5*time.Second)
+		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			d := net.Dialer{Timeout: 5 * time.Second}
+
+			rawConn, err := d.DialContext(ctx, "tcp", proxyAddr)
 			if err != nil {
 				return nil, err
 			}
+
 			tlsConn := tls.Client(rawConn, &tls.Config{
 				ServerName: u.Host,
 			})
@@ -64,6 +70,7 @@ func TestTunnelToReleaseAssets(t *testing.T) {
 				rawConn.Close()
 				return nil, err
 			}
+
 			return tlsConn, nil
 		},
 	}
@@ -77,6 +84,7 @@ func TestTunnelToReleaseAssets(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRequest: %v", err)
 	}
+
 	req.Header.Set("User-Agent", "Wget/1.21.2")
 
 	resp, err := client.Do(req)

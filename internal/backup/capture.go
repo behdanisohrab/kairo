@@ -2,12 +2,11 @@ package backup
 
 import (
 	"fmt"
-	"os"
-	"time"
-
 	"kairo/internal/database"
 	"kairo/internal/state"
 	"kairo/internal/version"
+	"os"
+	"time"
 )
 
 // Capture builds a full backup bundle from the live database, the in-memory
@@ -26,6 +25,7 @@ func Capture(db *database.DB, st *state.State, cfgPath string) (*Bundle, error) 
 	}
 
 	schemaVersion := int64(0)
+
 	if applied, err := db.AppliedMigrations(); err == nil {
 		for _, m := range applied {
 			if int64(m.Version) > schemaVersion {
@@ -35,6 +35,7 @@ func Capture(db *database.DB, st *state.State, cfgPath string) (*Bundle, error) 
 	}
 
 	cfgYAML := ""
+
 	if cfgPath != "" {
 		if b, err := os.ReadFile(cfgPath); err == nil {
 			cfgYAML = string(b)

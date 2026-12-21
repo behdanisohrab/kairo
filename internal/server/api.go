@@ -1,9 +1,16 @@
 package server
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
+	"kairo/internal/config"
+	"kairo/internal/database"
+	"kairo/internal/fileutil"
+	"kairo/internal/netutil"
+	"kairo/internal/resolve"
+	"kairo/internal/sni"
 	"log/slog"
 	"net"
 	"net/http"
@@ -13,14 +20,9 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
-
-	"kairo/internal/config"
-	"kairo/internal/database"
-	"kairo/internal/fileutil"
-	"kairo/internal/netutil"
-	"kairo/internal/resolve"
-	"kairo/internal/sni"
 )
+
+type authUserKey struct{}
 
 // handleAPI routes authenticated /api/* requests. Supports both the legacy
 // single API key and per-user API keys from the database.
@@ -33,10 +35,14 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request) {
 			if s.Metrics != nil {
 				s.Metrics.APIRateLimited.Inc()
 			}
+
 			writeJSON(w, http.StatusTooManyRequests, apiError("rate limit exceeded"))
+
 			return
 		}
+
 		s.handleLogin(w, r)
+
 		return
 	}
 
@@ -46,12 +52,17 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, apiError("invalid or missing authentication"))
 		return
 	}
+
+	r = r.WithContext(context.WithValue(r.Context(), authUserKey{}, user))
+
 	// Per-user rate limiting; 0 means unlimited
 	if !s.allowAPI(user) {
 		if s.Metrics != nil {
 			s.Metrics.APIRateLimited.Inc()
 		}
+
 		writeJSON(w, http.StatusTooManyRequests, apiError("rate limit exceeded"))
+
 		return
 	}
 
@@ -154,6 +165,9 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request) {
 
 // authenticateRequest checks for session cookie first, then falls back to API key.
 func (s *Server) authenticateRequest(r *http.Request) *database.User {
+	if u, ok := r.Context().Value(authUserKey{}).(*database.User); ok && u != nil {
+		return u
+	}
 	// Try session cookie first (requires DB)
 	if s.db != nil {
 		if cookie, err := r.Cookie("kairo_session"); err == nil {
@@ -170,6 +184,7 @@ func (s *Server) authenticateRequest(r *http.Request) *database.User {
 	if key == "" {
 		key = r.Header.Get("X-API-Key")
 	}
+
 	if key == "" {
 		if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
 			key = strings.TrimPrefix(auth, "Bearer ")
@@ -189,6 +204,7 @@ func (s *Server) authenticateRequest(r *http.Request) *database.User {
 				return admin
 			}
 		}
+
 		return &database.User{
 			ID:       0,
 			Username: "admin",
@@ -223,12 +239,15 @@ func (s *Server) handleAllow(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusForbidden, apiError("admin access required"))
 			return
 		}
+
 		ips, err := s.db.DistinctAllowedIPs()
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, apiError(err.Error()))
 			return
 		}
+
 		writeJSON(w, http.StatusOK, apiData(ips))
+
 		return
 	}
 
@@ -240,21 +259,26 @@ func (s *Server) handleAllow(w http.ResponseWriter, r *http.Request) {
 		if r.Body != nil {
 			_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req)
 		}
+
 		ipParam = req.IP
 	}
+
 	if ipParam == "" {
 		writeJSON(w, http.StatusBadRequest, apiError("missing 'ip' query parameter"))
 		return
 	}
+
 	canonical, isCIDR, err := netutil.NormalizeIPOrCIDR(ipParam)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, apiError("invalid IP or CIDR address"))
 		return
 	}
+
 	if isCIDR && !isAdmin(user) {
 		writeJSON(w, http.StatusForbidden, apiError("only admins can define CIDR ranges"))
 		return
 	}
+
 	if !isCIDR {
 		ip := net.ParseIP(canonical)
 		if ip != nil && ip.IsLoopback() {
@@ -271,6 +295,7 @@ func (s *Server) handleAllow(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusConflict, apiError("IP already allowlisted"))
 			return
 		}
+
 		if !isAdmin(user) && user.IpLimit != 0 {
 			cnt, _ := s.db.CountUserIPs(user.ID)
 			if cnt >= user.IpLimit {
@@ -278,6 +303,7 @@ func (s *Server) handleAllow(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+
 		if err := s.db.AddUserIP(user.ID, canonical); err != nil && !strings.Contains(err.Error(), "UNIQUE") {
 			writeJSON(w, http.StatusInternalServerError, apiError(err.Error()))
 			return
@@ -291,6 +317,7 @@ func (s *Server) handleAllow(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, apiError(err.Error()))
 			return
 		}
+
 		if !removedDB {
 			writeJSON(w, http.StatusNotFound, apiError("IP is not allowlisted for you"))
 			return
@@ -299,6 +326,7 @@ func (s *Server) handleAllow(w http.ResponseWriter, r *http.Request) {
 		if ok, _ := s.db.IsIPAllowlistedAny(canonical); !ok {
 			s.st.RemoveAllowedString(canonical)
 		}
+
 		writeJSON(w, http.StatusOK, apiMessage("IP removed from your allowlist"))
 	default:
 		writeJSON(w, http.StatusMethodNotAllowed, apiError("method not allowed"))
@@ -310,6 +338,7 @@ func (s *Server) handleMyIP(w http.ResponseWriter, r *http.Request) {
 	if ip := s.clientIP(r); ip != nil {
 		ipStr = ip.String()
 	}
+
 	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "ip": ipStr})
 }
 
@@ -319,6 +348,7 @@ func (s *Server) handleMyIPs(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, apiError("not authenticated"))
 		return
 	}
+
 	switch r.Method {
 	case http.MethodGet:
 		ips, err := s.db.ListUserIPs(user.ID)
@@ -326,23 +356,29 @@ func (s *Server) handleMyIPs(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, apiError(err.Error()))
 			return
 		}
+
 		if ips == nil {
 			ips = []database.UserAllowedIP{}
 		}
+
 		clientIP := ""
 		clientIPCovered := false
 		clientIPCoveredBy := ""
+
 		if ip := s.clientIP(r); ip != nil {
 			clientIP = ip.String()
 			for _, item := range ips {
 				if item.IP == clientIP {
 					clientIPCovered = true
 					clientIPCoveredBy = item.IP
+
 					break
 				}
+
 				if item.IsCIDR && netutil.CIDRContainsIP(item.IP, clientIP) {
 					clientIPCovered = true
 					clientIPCoveredBy = item.IP
+
 					break
 				}
 			}
@@ -358,6 +394,7 @@ func (s *Server) handleMyIPs(w http.ResponseWriter, r *http.Request) {
 			"client_ip_covered":    clientIPCovered,
 			"client_ip_covered_by": clientIPCoveredBy,
 		})
+
 		return
 	case http.MethodPost:
 		ipParam := r.URL.Query().Get("ip")
@@ -366,22 +403,27 @@ func (s *Server) handleMyIPs(w http.ResponseWriter, r *http.Request) {
 			var req struct {
 				IP string `json:"ip"`
 			}
+
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			ipParam = req.IP
 		}
+
 		if ipParam == "" {
 			writeJSON(w, http.StatusBadRequest, apiErrorCode("IP address is required", "missing_ip"))
 			return
 		}
+
 		canonical, isCIDR, err := netutil.NormalizeIPOrCIDR(ipParam)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, apiErrorCode("Invalid IP or CIDR address", "invalid_ip_or_cidr"))
 			return
 		}
+
 		if isCIDR && !isAdmin(user) {
 			writeJSON(w, http.StatusForbidden, apiErrorCode("Defining CIDR ranges requires admin access", "only_admins_cidr"))
 			return
 		}
+
 		if !isCIDR {
 			ip := net.ParseIP(canonical)
 			if ip != nil && ip.IsLoopback() {
@@ -392,11 +434,13 @@ func (s *Server) handleMyIPs(w http.ResponseWriter, r *http.Request) {
 
 		// Check overlap with existing user IPs
 		existing, _ := s.db.GetUserIPStrings(user.ID)
+
 		conflictType, conflictEntry := netutil.FindOverlap(existing, canonical)
-		if conflictType == "exact" {
+		switch conflictType {
+		case "exact":
 			writeJSON(w, http.StatusConflict, apiErrorCode("This address is already in your allowlist", "ip_already_exists"))
 			return
-		} else if conflictType == "covered_by_cidr" {
+		case "covered_by_cidr":
 			writeJSON(w, http.StatusConflict, apiErrorCode(fmt.Sprintf("This address is already covered by CIDR %s", conflictEntry), "ip_covered_by_cidr"))
 			return
 		}
@@ -409,17 +453,20 @@ func (s *Server) handleMyIPs(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+
 		if err := s.db.AddUserIP(user.ID, canonical); err != nil {
 			if strings.Contains(err.Error(), "UNIQUE") {
 				writeJSON(w, http.StatusConflict, apiErrorCode("This address is already in your allowlist", "ip_already_exists"))
 			} else {
 				writeJSON(w, http.StatusInternalServerError, apiError(err.Error()))
 			}
+
 			return
 		}
 		// also add to global allowlist for DNS (union)
 		s.st.AddAllowedString(canonical)
 		writeJSON(w, http.StatusOK, apiMessage("IP added"))
+
 		return
 	case http.MethodDelete:
 		ipParam := r.URL.Query().Get("ip")
@@ -427,16 +474,19 @@ func (s *Server) handleMyIPs(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, apiError("missing ip"))
 			return
 		}
+
 		canonical, _, err := netutil.NormalizeIPOrCIDR(ipParam)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, apiError("invalid IP or CIDR"))
 			return
 		}
+
 		removed, err := s.db.RemoveUserIP(user.ID, canonical)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, apiError(err.Error()))
 			return
 		}
+
 		if !removed {
 			writeJSON(w, http.StatusNotFound, apiError("IP not found for user"))
 			return
@@ -446,7 +496,9 @@ func (s *Server) handleMyIPs(w http.ResponseWriter, r *http.Request) {
 		if ok, _ := s.db.IsIPAllowlistedAny(canonical); !ok {
 			s.st.RemoveAllowedString(canonical)
 		}
+
 		writeJSON(w, http.StatusOK, apiMessage("IP removed"))
+
 		return
 	default:
 		writeJSON(w, http.StatusMethodNotAllowed, apiError("method not allowed"))
@@ -466,16 +518,19 @@ func (s *Server) handleUserIPs(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, apiError("invalid path"))
 		return
 	}
+
 	id, err := strconv.Atoi(parts[2])
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, apiError("invalid user id"))
 		return
 	}
+
 	target, err := s.db.GetUserByID(id)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, apiError(err.Error()))
 		return
 	}
+
 	if target == nil {
 		writeJSON(w, http.StatusNotFound, apiError("user not found"))
 		return
@@ -488,10 +543,13 @@ func (s *Server) handleUserIPs(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, apiError(err.Error()))
 			return
 		}
+
 		if ips == nil {
 			ips = []database.UserAllowedIP{}
 		}
+
 		writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "ips": ips, "limit": target.IpLimit, "count": len(ips)})
+
 		return
 	case http.MethodPost:
 		ipParam := r.URL.Query().Get("ip")
@@ -499,18 +557,22 @@ func (s *Server) handleUserIPs(w http.ResponseWriter, r *http.Request) {
 			var req struct {
 				IP string `json:"ip"`
 			}
+
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			ipParam = req.IP
 		}
+
 		if ipParam == "" {
 			writeJSON(w, http.StatusBadRequest, apiError("missing ip"))
 			return
 		}
+
 		canonical, isCIDR, err := netutil.NormalizeIPOrCIDR(ipParam)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, apiError("invalid IP or CIDR"))
 			return
 		}
+
 		if !isCIDR {
 			ip := net.ParseIP(canonical)
 			if ip != nil && ip.IsLoopback() {
@@ -518,6 +580,7 @@ func (s *Server) handleUserIPs(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+
 		if target.IpLimit != 0 {
 			cnt, _ := s.db.CountUserIPs(id)
 			if cnt >= target.IpLimit {
@@ -525,16 +588,20 @@ func (s *Server) handleUserIPs(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+
 		if err := s.db.AddUserIP(id, canonical); err != nil {
 			if strings.Contains(err.Error(), "UNIQUE") {
 				writeJSON(w, http.StatusConflict, apiError("IP already exists"))
 			} else {
 				writeJSON(w, http.StatusInternalServerError, apiError(err.Error()))
 			}
+
 			return
 		}
+
 		s.st.AddAllowedString(canonical)
 		writeJSON(w, http.StatusOK, apiMessage("IP added for user"))
+
 		return
 	case http.MethodDelete:
 		ipParam := r.URL.Query().Get("ip")
@@ -542,24 +609,30 @@ func (s *Server) handleUserIPs(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, apiError("missing ip"))
 			return
 		}
+
 		canonical, _, err := netutil.NormalizeIPOrCIDR(ipParam)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, apiError("invalid IP or CIDR"))
 			return
 		}
+
 		removed, err := s.db.RemoveUserIP(id, canonical)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, apiError(err.Error()))
 			return
 		}
+
 		if !removed {
 			writeJSON(w, http.StatusNotFound, apiError("IP not found"))
 			return
 		}
+
 		if ok, _ := s.db.IsIPAllowlistedAny(canonical); !ok {
 			s.st.RemoveAllowedString(canonical)
 		}
+
 		writeJSON(w, http.StatusOK, apiMessage("IP removed for user"))
+
 		return
 	default:
 		writeJSON(w, http.StatusMethodNotAllowed, apiError("method not allowed"))
@@ -571,17 +644,21 @@ func (s *Server) handleAdminListIPs(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, apiError("database not initialized"))
 		return
 	}
+
 	caller := s.authenticateRequest(r)
 	if caller == nil {
 		writeJSON(w, http.StatusUnauthorized, apiError("not authenticated"))
 		return
 	}
+
 	var targetUserID *int
+
 	if uidStr := r.URL.Query().Get("user_id"); uidStr != "" {
 		if uid, err := strconv.Atoi(uidStr); err == nil {
 			targetUserID = &uid
 		}
 	}
+
 	search := r.URL.Query().Get("search")
 
 	ips, err := s.db.ListUserIPsFiltered(targetUserID, nil, search)
@@ -589,9 +666,11 @@ func (s *Server) handleAdminListIPs(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, apiError(err.Error()))
 		return
 	}
+
 	if ips == nil {
 		ips = []database.UserAllowedIP{}
 	}
+
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"ok":  true,
 		"ips": ips,
@@ -603,11 +682,13 @@ func (s *Server) handleAdminAddIP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, apiError("database not initialized"))
 		return
 	}
+
 	caller := s.authenticateRequest(r)
 	if caller == nil {
 		writeJSON(w, http.StatusUnauthorized, apiError("not authenticated"))
 		return
 	}
+
 	var req struct {
 		UserID int    `json:"user_id"`
 		IP     string `json:"ip"`
@@ -616,15 +697,18 @@ func (s *Server) handleAdminAddIP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, apiError("invalid request body"))
 		return
 	}
+
 	if req.UserID <= 0 {
 		writeJSON(w, http.StatusBadRequest, apiError("invalid user_id"))
 		return
 	}
+
 	canonical, isCIDR, err := netutil.NormalizeIPOrCIDR(req.IP)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, apiError("invalid IP or CIDR"))
 		return
 	}
+
 	if !isCIDR {
 		ip := net.ParseIP(canonical)
 		if ip != nil && ip.IsLoopback() {
@@ -641,11 +725,13 @@ func (s *Server) handleAdminAddIP(w http.ResponseWriter, r *http.Request) {
 
 	// Check overlap with existing target user IPs
 	existing, _ := s.db.GetUserIPStrings(req.UserID)
+
 	conflictType, conflictEntry := netutil.FindOverlap(existing, canonical)
-	if conflictType == "exact" {
+	switch conflictType {
+	case "exact":
 		writeJSON(w, http.StatusConflict, apiErrorCode("This address is already registered for this user", "ip_already_exists"))
 		return
-	} else if conflictType == "covered_by_cidr" {
+	case "covered_by_cidr":
 		writeJSON(w, http.StatusConflict, apiErrorCode(fmt.Sprintf("This address is already covered by user CIDR %s", conflictEntry), "ip_covered_by_cidr"))
 		return
 	}
@@ -664,8 +750,10 @@ func (s *Server) handleAdminAddIP(w http.ResponseWriter, r *http.Request) {
 		} else {
 			writeJSON(w, http.StatusInternalServerError, apiError(err.Error()))
 		}
+
 		return
 	}
+
 	s.st.AddAllowedString(canonical)
 	writeJSON(w, http.StatusOK, apiMessage("IP added"))
 }
@@ -675,16 +763,19 @@ func (s *Server) handleAdminDeleteIP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, apiError("database not initialized"))
 		return
 	}
+
 	caller := s.authenticateRequest(r)
 	if caller == nil {
 		writeJSON(w, http.StatusUnauthorized, apiError("not authenticated"))
 		return
 	}
+
 	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 	if len(parts) < 4 {
 		writeJSON(w, http.StatusBadRequest, apiError("invalid path"))
 		return
 	}
+
 	id, err := strconv.Atoi(parts[3])
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, apiError("invalid ip id"))
@@ -696,6 +787,7 @@ func (s *Server) handleAdminDeleteIP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, apiError(err.Error()))
 		return
 	}
+
 	if entry == nil {
 		writeJSON(w, http.StatusNotFound, apiError("IP entry not found"))
 		return
@@ -706,6 +798,7 @@ func (s *Server) handleAdminDeleteIP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, apiError(err.Error()))
 		return
 	}
+
 	if !removed {
 		writeJSON(w, http.StatusNotFound, apiError("IP not found"))
 		return
@@ -714,6 +807,7 @@ func (s *Server) handleAdminDeleteIP(w http.ResponseWriter, r *http.Request) {
 	if ok, _ := s.db.IsIPAllowlistedAny(entry.IP); !ok {
 		s.st.RemoveAllowedString(entry.IP)
 	}
+
 	writeJSON(w, http.StatusOK, apiMessage("IP removed"))
 }
 
@@ -722,14 +816,17 @@ func (s *Server) handleListDNSForwards(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, apiError("database not initialized"))
 		return
 	}
+
 	rules, err := s.db.ListDNSForwardRules()
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, apiError(err.Error()))
 		return
 	}
+
 	if rules == nil {
 		rules = []database.DNSForwardRule{}
 	}
+
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"ok":    true,
 		"rules": rules,
@@ -741,6 +838,7 @@ func (s *Server) handleCreateDNSForward(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusInternalServerError, apiError("database not initialized"))
 		return
 	}
+
 	var req struct {
 		Pattern     string   `json:"pattern"`
 		Nameservers []string `json:"nameservers"`
@@ -750,31 +848,39 @@ func (s *Server) handleCreateDNSForward(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusBadRequest, apiError("invalid request body"))
 		return
 	}
+
 	req.Pattern = strings.TrimSpace(strings.ToLower(req.Pattern))
 	if req.Pattern == "" {
 		writeJSON(w, http.StatusBadRequest, apiError("pattern is required"))
 		return
 	}
+
 	if len(req.Nameservers) == 0 {
 		writeJSON(w, http.StatusBadRequest, apiError("at least one nameserver is required"))
 		return
 	}
+
 	var cleanedNS []string
+
 	for _, ns := range req.Nameservers {
 		ns = strings.TrimSpace(ns)
 		if ns == "" {
 			continue
 		}
+
 		host, port, err := net.SplitHostPort(ns)
 		if err != nil {
 			host = ns
 			port = "53"
 		}
+
 		if host == "" {
 			continue
 		}
+
 		cleanedNS = append(cleanedNS, net.JoinHostPort(host, port))
 	}
+
 	if len(cleanedNS) == 0 {
 		writeJSON(w, http.StatusBadRequest, apiError("valid nameservers required"))
 		return
@@ -787,9 +893,12 @@ func (s *Server) handleCreateDNSForward(w http.ResponseWriter, r *http.Request) 
 		} else {
 			writeJSON(w, http.StatusInternalServerError, apiError(err.Error()))
 		}
+
 		return
 	}
+
 	_ = s.ReloadDNSForwardRules()
+
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"ok":   true,
 		"rule": rule,
@@ -801,26 +910,32 @@ func (s *Server) handleDeleteDNSForward(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusInternalServerError, apiError("database not initialized"))
 		return
 	}
+
 	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 	if len(parts) < 3 {
 		writeJSON(w, http.StatusBadRequest, apiError("invalid path"))
 		return
 	}
+
 	id, err := strconv.Atoi(parts[2])
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, apiError("invalid id"))
 		return
 	}
+
 	removed, err := s.db.RemoveDNSForwardRule(id)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, apiError(err.Error()))
 		return
 	}
+
 	if !removed {
 		writeJSON(w, http.StatusNotFound, apiError("rule not found"))
 		return
 	}
+
 	_ = s.ReloadDNSForwardRules()
+
 	writeJSON(w, http.StatusOK, apiMessage("DNS forward rule removed"))
 }
 
@@ -844,10 +959,12 @@ func (s *Server) handleRestricted(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, apiError(err.Error()))
 			return
 		}
+
 		if !added {
 			writeJSON(w, http.StatusConflict, apiError("domain already restricted"))
 			return
 		}
+
 		writeJSON(w, http.StatusOK, apiMessage("domain restricted"))
 	case http.MethodDelete:
 		removed, err := s.st.RemoveRestricted(domain)
@@ -855,10 +972,12 @@ func (s *Server) handleRestricted(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, apiError(err.Error()))
 			return
 		}
+
 		if !removed {
 			writeJSON(w, http.StatusNotFound, apiError("domain is not restricted"))
 			return
 		}
+
 		writeJSON(w, http.StatusOK, apiMessage("domain unrestricted"))
 	default:
 		writeJSON(w, http.StatusMethodNotAllowed, apiError("method not allowed"))
@@ -887,10 +1006,12 @@ func (s *Server) handleDirect(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, apiError(err.Error()))
 			return
 		}
+
 		if !added {
 			writeJSON(w, http.StatusConflict, apiError("domain already in direct mode"))
 			return
 		}
+
 		writeJSON(w, http.StatusOK, apiMessage("domain switched to direct mode"))
 	case http.MethodDelete:
 		removed, err := s.st.RemoveDirect(domain)
@@ -898,10 +1019,12 @@ func (s *Server) handleDirect(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, apiError(err.Error()))
 			return
 		}
+
 		if !removed {
 			writeJSON(w, http.StatusNotFound, apiError("domain is not in direct mode"))
 			return
 		}
+
 		writeJSON(w, http.StatusOK, apiMessage("domain returned to tunnelled mode"))
 	default:
 		writeJSON(w, http.StatusMethodNotAllowed, apiError("method not allowed"))
@@ -918,6 +1041,7 @@ func (s *Server) handleRestrictedBatch(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, apiError("invalid request body: "+err.Error()))
 		return
 	}
+
 	if len(req.Domains) == 0 {
 		writeJSON(w, http.StatusBadRequest, apiError("domains list cannot be empty"))
 		return
@@ -930,6 +1054,7 @@ func (s *Server) handleRestrictedBatch(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, apiError(err.Error()))
 			return
 		}
+
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"ok":      true,
 			"added":   added,
@@ -941,6 +1066,7 @@ func (s *Server) handleRestrictedBatch(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, apiError(err.Error()))
 			return
 		}
+
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"ok":      true,
 			"removed": removed,
@@ -957,6 +1083,7 @@ func (s *Server) handleDirectBatch(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, apiError("invalid request body: "+err.Error()))
 		return
 	}
+
 	if len(req.Domains) == 0 {
 		writeJSON(w, http.StatusBadRequest, apiError("domains list cannot be empty"))
 		return
@@ -969,6 +1096,7 @@ func (s *Server) handleDirectBatch(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, apiError(err.Error()))
 			return
 		}
+
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"ok":      true,
 			"added":   added,
@@ -980,6 +1108,7 @@ func (s *Server) handleDirectBatch(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, apiError(err.Error()))
 			return
 		}
+
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"ok":      true,
 			"removed": removed,
@@ -995,11 +1124,13 @@ func (s *Server) handleGenerate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, apiError("method not allowed"))
 		return
 	}
+
 	added, failed, err := s.st.GenerateIPs()
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, apiError(err.Error()))
 		return
 	}
+
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"ok":         true,
 		"added":      added,
@@ -1035,12 +1166,13 @@ func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	usageMap := make(map[int]int64)
+	var usageMap map[int]int64
 	if from, to, ok := parseDateRange(r); ok {
 		usageMap, _ = s.db.AllUsersDataUsageRange(from, to)
 	} else {
 		usageMap, _ = s.db.AllUsersTotalDataUsage()
 	}
+
 	type userJSON struct {
 		ID        int        `json:"id"`
 		Username  string     `json:"username"`
@@ -1069,6 +1201,7 @@ func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
 			LastLogin: u.LastLogin,
 		})
 	}
+
 	if result == nil {
 		result = []userJSON{}
 	}
@@ -1084,7 +1217,9 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, apiError("method not allowed"))
 		return
 	}
+
 	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+
 	var req struct {
 		Username  string `json:"username"`
 		Password  string `json:"password"`
@@ -1096,21 +1231,25 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, apiError("invalid request body"))
 		return
 	}
+
 	req.Username = strings.TrimSpace(req.Username)
 	if len(req.Username) < 3 || len(req.Username) > 32 {
 		writeJSON(w, http.StatusBadRequest, apiError("username must be 3-32 characters"))
 		return
 	}
+
 	if len(req.Password) < 6 || len(req.Password) > 128 {
 		writeJSON(w, http.StatusBadRequest, apiError("password must be 6-128 characters"))
 		return
 	}
+
 	for _, ch := range req.Username {
-		if !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' || ch == '.' || ch == '_' || ch == '-') {
+		if (ch < 'a' || ch > 'z') && (ch < 'A' || ch > 'Z') && (ch < '0' || ch > '9') && ch != '.' && ch != '_' && ch != '-' {
 			writeJSON(w, http.StatusBadRequest, apiError("username contains invalid characters"))
 			return
 		}
 	}
+
 	rateLimit := 100
 	if req.RateLimit != nil {
 		rateLimit = *req.RateLimit
@@ -1118,11 +1257,13 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, apiError("rate_limit cannot be negative"))
 			return
 		}
+
 		if rateLimit > 10000 {
 			writeJSON(w, http.StatusBadRequest, apiError("rate_limit too large (max 10000, 0 for unlimited)"))
 			return
 		}
 	}
+
 	ipLimit := 3
 	if req.IpLimit != nil {
 		ipLimit = *req.IpLimit
@@ -1148,6 +1289,7 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, apiError(err.Error()))
 			return
 		}
+
 		user.DataLimit = *req.DataLimit
 	}
 
@@ -1170,7 +1312,9 @@ func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, apiError("method not allowed"))
 		return
 	}
+
 	idStr := strings.TrimPrefix(strings.TrimSuffix(r.URL.Path, "/"), "/api/users/")
+
 	id, err := strconv.Atoi(idStr)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, apiError("invalid user id"))
@@ -1182,18 +1326,27 @@ func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, apiError(err.Error()))
 		return
 	}
+
 	if target == nil {
 		writeJSON(w, http.StatusNotFound, apiError("user not found"))
 		return
 	}
+
 	if target.Role == "admin" {
 		writeJSON(w, http.StatusForbidden, apiError("cannot delete admin user"))
 		return
 	}
 
+	userIPs, _ := s.db.GetUserIPStrings(id)
 	if err := s.db.DeleteUserAtomic(id); err != nil {
 		writeJSON(w, http.StatusInternalServerError, apiError(err.Error()))
 		return
+	}
+
+	for _, ip := range userIPs {
+		if ok, _ := s.db.IsIPAllowlistedAny(ip); !ok {
+			s.st.RemoveAllowedString(ip)
+		}
 	}
 
 	writeJSON(w, http.StatusOK, apiMessage("user deleted"))
@@ -1205,7 +1358,9 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, apiError("method not allowed"))
 		return
 	}
+
 	idStr := strings.TrimPrefix(strings.TrimSuffix(r.URL.Path, "/"), "/api/users/")
+
 	id, err := strconv.Atoi(idStr)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, apiError("invalid user id"))
@@ -1213,6 +1368,7 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, 1024)
+
 	var req struct {
 		Username *string `json:"username"`
 		Password *string `json:"password"`
@@ -1227,6 +1383,7 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, apiError(err.Error()))
 		return
 	}
+
 	if target == nil {
 		writeJSON(w, http.StatusNotFound, apiError("user not found"))
 		return
@@ -1236,13 +1393,15 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 	if req.Username != nil {
 		username = strings.TrimSpace(*req.Username)
 	}
+
 	if username != "" && username != target.Username {
 		if len(username) < 3 || len(username) > 32 {
 			writeJSON(w, http.StatusBadRequest, apiError("username must be 3-32 characters"))
 			return
 		}
+
 		for _, ch := range username {
-			if !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' || ch == '.' || ch == '_' || ch == '-') {
+			if (ch < 'a' || ch > 'z') && (ch < 'A' || ch > 'Z') && (ch < '0' || ch > '9') && ch != '.' && ch != '_' && ch != '-' {
 				writeJSON(w, http.StatusBadRequest, apiError("username contains invalid characters"))
 				return
 			}
@@ -1253,6 +1412,7 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 	if req.Password != nil {
 		password = *req.Password
 	}
+
 	if password != "" && (len(password) < 6 || len(password) > 128) {
 		writeJSON(w, http.StatusBadRequest, apiError("password must be 6-128 characters"))
 		return
@@ -1268,6 +1428,7 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, apiError("failed to load updated user"))
 		return
 	}
+
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"ok": true,
 		"user": map[string]interface{}{
@@ -1291,9 +1452,11 @@ func (s *Server) handleRegenerateAPIKey(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusMethodNotAllowed, apiError("method not allowed"))
 		return
 	}
+
 	path := strings.TrimPrefix(r.URL.Path, "/api/users/")
 	path = strings.TrimSuffix(path, "/api-key/regenerate")
 	path = strings.TrimSuffix(path, "/")
+
 	id, err := strconv.Atoi(path)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, apiError("invalid user id"))
@@ -1305,6 +1468,7 @@ func (s *Server) handleRegenerateAPIKey(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusInternalServerError, apiError(err.Error()))
 		return
 	}
+
 	if target == nil {
 		writeJSON(w, http.StatusNotFound, apiError("user not found"))
 		return
@@ -1351,20 +1515,25 @@ func (s *Server) handleMyRegenerateAPIKey(w http.ResponseWriter, r *http.Request
 // when either parameter is absent or malformed.
 func parseDateRange(r *http.Request) (from, to time.Time, ok bool) {
 	fromStr := strings.TrimSpace(r.URL.Query().Get("from"))
+
 	toStr := strings.TrimSpace(r.URL.Query().Get("to"))
 	if fromStr == "" || toStr == "" {
 		return time.Time{}, time.Time{}, false
 	}
+
 	f, err := time.Parse("2006-01-02", fromStr)
 	if err != nil {
 		return time.Time{}, time.Time{}, false
 	}
+
 	t, err := time.Parse("2006-01-02", toStr)
 	if err != nil {
 		return time.Time{}, time.Time{}, false
 	}
+
 	from = time.Date(f.Year(), f.Month(), f.Day(), 0, 0, 0, 0, time.UTC)
 	to = time.Date(t.Year(), t.Month(), t.Day(), 23, 59, 59, 0, time.UTC)
+
 	return from, to, true
 }
 
@@ -1390,6 +1559,7 @@ func (s *Server) buildUsageResponse(u *database.User) (map[string]interface{}, e
 	if err != nil {
 		return nil, err
 	}
+
 	ipUsed, err := s.db.CountUserIPs(u.ID)
 	if err != nil {
 		return nil, err
@@ -1402,6 +1572,7 @@ func (s *Server) buildUsageResponse(u *database.User) (map[string]interface{}, e
 			dataRemaining = 0
 		}
 	}
+
 	ipRemaining := 0
 	if u.IpLimit > 0 {
 		ipRemaining = u.IpLimit - ipUsed
@@ -1440,11 +1611,13 @@ func (s *Server) handleMyUsage(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, apiError("not authenticated"))
 		return
 	}
+
 	resp, err := s.buildUsageResponse(user)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, apiError(err.Error()))
 		return
 	}
+
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -1453,25 +1626,30 @@ func (s *Server) handleUserUsage(w http.ResponseWriter, r *http.Request) {
 	idStr := strings.TrimPrefix(strings.TrimSuffix(r.URL.Path, "/"), "/api/users/")
 	idStr = strings.TrimSuffix(idStr, "/usage")
 	idStr = strings.TrimSuffix(idStr, "/")
+
 	id, err := strconv.Atoi(idStr)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, apiError("invalid user id"))
 		return
 	}
+
 	target, err := s.db.GetUserByID(id)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, apiError(err.Error()))
 		return
 	}
+
 	if target == nil {
 		writeJSON(w, http.StatusNotFound, apiError("user not found"))
 		return
 	}
+
 	resp, err := s.buildUsageResponse(target)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, apiError(err.Error()))
 		return
 	}
+
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -1481,17 +1659,21 @@ func (s *Server) handleMyTraffic(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, apiError("not authenticated"))
 		return
 	}
+
 	hours := rangeHours(r)
 	buckets, _ := s.db.UserTrafficBuckets(hours, user.ID)
 	connections, uniqueDomains, bytesSent, bytesReceived, _ := s.db.UserTrafficTotals(hours, user.ID)
 	topIPs, _ := s.db.TopIPs(hours, 10, &user.ID)
+
 	recent, _ := s.db.GetConnectionLogsByUser(user.ID, 30)
 	if recent == nil {
 		recent = []database.ConnectionLog{}
 	}
+
 	if topIPs == nil {
 		topIPs = []database.IPTrafficStats{}
 	}
+
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"ok":             true,
 		"user_id":        user.ID,
@@ -1517,16 +1699,20 @@ func (s *Server) handleTraffic(w http.ResponseWriter, r *http.Request) {
 	topUsers, _ := s.db.TopUsers(hours, 10)
 	topIPs, _ := s.db.TopIPs(hours, 10, nil)
 	connections, uniqueIPs, bytesSent, bytesReceived, _ := s.db.TrafficTotals(hours)
+
 	recent, _ := s.db.RecentConnections(30)
 	if recent == nil {
 		recent = []database.ConnectionLog{}
 	}
+
 	if topUsers == nil {
 		topUsers = []database.UserTrafficStats{}
 	}
+
 	if topIPs == nil {
 		topIPs = []database.IPTrafficStats{}
 	}
+
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"ok":             true,
 		"range_hours":    hours,
@@ -1559,12 +1745,15 @@ func (s *Server) handleUpdateUserRateLimit(w http.ResponseWriter, r *http.Reques
 	suffix := "/rate-limit"
 	idStr := strings.TrimPrefix(strings.TrimSuffix(r.URL.Path, suffix), prefix)
 	idStr = strings.TrimSuffix(idStr, "/")
+
 	id, err := strconv.Atoi(idStr)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, apiError("invalid user id"))
 		return
 	}
+
 	r.Body = http.MaxBytesReader(w, r.Body, 1024)
+
 	var req struct {
 		RateLimit *int `json:"rate_limit"`
 	}
@@ -1572,20 +1761,24 @@ func (s *Server) handleUpdateUserRateLimit(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusBadRequest, apiError("rate_limit is required"))
 		return
 	}
+
 	rl := *req.RateLimit
 	if rl < 0 || rl > 10000 {
 		writeJSON(w, http.StatusBadRequest, apiError("rate_limit must be 0 (unlimited) to 10000"))
 		return
 	}
+
 	target, err := s.db.GetUserByID(id)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, apiError(err.Error()))
 		return
 	}
+
 	if target == nil {
 		writeJSON(w, http.StatusNotFound, apiError("user not found"))
 		return
 	}
+
 	if err := s.db.UpdateUserRateLimit(id, rl); err != nil {
 		writeJSON(w, http.StatusInternalServerError, apiError(err.Error()))
 		return
@@ -1600,16 +1793,20 @@ func (s *Server) handleUpdateUserIpLimit(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusMethodNotAllowed, apiError("method not allowed"))
 		return
 	}
+
 	prefix := "/api/users/"
 	suffix := "/ip-limit"
 	idStr := strings.TrimPrefix(strings.TrimSuffix(r.URL.Path, suffix), prefix)
 	idStr = strings.TrimSuffix(idStr, "/")
+
 	id, err := strconv.Atoi(idStr)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, apiError("invalid user id"))
 		return
 	}
+
 	r.Body = http.MaxBytesReader(w, r.Body, 1024)
+
 	var req struct {
 		IpLimit *int `json:"ip_limit"`
 	}
@@ -1617,24 +1814,29 @@ func (s *Server) handleUpdateUserIpLimit(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusBadRequest, apiError("ip_limit is required"))
 		return
 	}
+
 	il := *req.IpLimit
 	if il < 0 || il > 100 {
 		writeJSON(w, http.StatusBadRequest, apiError("ip_limit must be 0 (unlimited) to 100"))
 		return
 	}
+
 	target, err := s.db.GetUserByID(id)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, apiError(err.Error()))
 		return
 	}
+
 	if target == nil {
 		writeJSON(w, http.StatusNotFound, apiError("user not found"))
 		return
 	}
+
 	if err := s.db.UpdateUserIpLimit(id, il); err != nil {
 		writeJSON(w, http.StatusInternalServerError, apiError(err.Error()))
 		return
 	}
+
 	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "ip_limit": il, "unlimited": il == 0})
 }
 
@@ -1643,16 +1845,20 @@ func (s *Server) handleUpdateUserDataLimit(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusMethodNotAllowed, apiError("method not allowed"))
 		return
 	}
+
 	prefix := "/api/users/"
 	suffix := "/data-limit"
 	idStr := strings.TrimPrefix(strings.TrimSuffix(r.URL.Path, suffix), prefix)
 	idStr = strings.TrimSuffix(idStr, "/")
+
 	id, err := strconv.Atoi(idStr)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, apiError("invalid user id"))
 		return
 	}
+
 	r.Body = http.MaxBytesReader(w, r.Body, 1024)
+
 	var req struct {
 		DataLimit *int64 `json:"data_limit"`
 	}
@@ -1660,24 +1866,29 @@ func (s *Server) handleUpdateUserDataLimit(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusBadRequest, apiError("data_limit is required"))
 		return
 	}
+
 	dl := *req.DataLimit
 	if dl < 0 {
 		writeJSON(w, http.StatusBadRequest, apiError("data_limit must be 0 (unlimited) or greater"))
 		return
 	}
+
 	target, err := s.db.GetUserByID(id)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, apiError(err.Error()))
 		return
 	}
+
 	if target == nil {
 		writeJSON(w, http.StatusNotFound, apiError("user not found"))
 		return
 	}
+
 	if err := s.db.UpdateUserDataLimit(id, dl); err != nil {
 		writeJSON(w, http.StatusInternalServerError, apiError(err.Error()))
 		return
 	}
+
 	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "data_limit": dl, "unlimited": dl == 0})
 }
 
@@ -1698,10 +1909,12 @@ func (s *Server) handleDomainCheck(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, apiError("missing domain"))
 		return
 	}
+
 	if len(domain) > 253 {
 		writeJSON(w, http.StatusBadRequest, apiError("domain too long"))
 		return
 	}
+
 	restricted := s.st.IsRestricted(domain)
 	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "restricted": restricted, "domain": domain})
 }
@@ -1712,7 +1925,9 @@ func (s *Server) handleDomainRequest(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, apiError("not authenticated"))
 		return
 	}
+
 	r.Body = http.MaxBytesReader(w, r.Body, 1024)
+
 	var req struct {
 		Domain string `json:"domain"`
 	}
@@ -1720,29 +1935,36 @@ func (s *Server) handleDomainRequest(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		req.Domain = r.URL.Query().Get("domain")
 	}
+
 	domain := strings.TrimSpace(req.Domain)
+
 	domain = strings.ToLower(domain)
 	if domain == "" {
 		writeJSON(w, http.StatusBadRequest, apiError("domain is required"))
 		return
 	}
+
 	if len(domain) < 3 || len(domain) > 253 {
 		writeJSON(w, http.StatusBadRequest, apiError("invalid domain length"))
 		return
 	}
+
 	if strings.Contains(domain, " ") || strings.Contains(domain, "/") {
 		writeJSON(w, http.StatusBadRequest, apiError("invalid domain format"))
 		return
 	}
+
 	if s.st.IsRestricted(domain) {
 		writeJSON(w, http.StatusConflict, apiError("domain already proxied"))
 		return
 	}
+
 	dr, err := s.db.CreateDomainRequest(user.ID, domain)
 	if err != nil {
 		writeJSON(w, http.StatusConflict, apiError(err.Error()))
 		return
 	}
+
 	writeJSON(w, http.StatusCreated, map[string]interface{}{"ok": true, "request": dr})
 }
 
@@ -1752,9 +1974,11 @@ func (s *Server) handleListDomainRequests(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusInternalServerError, apiError(err.Error()))
 		return
 	}
+
 	if reqs == nil {
 		reqs = []database.DomainRequest{}
 	}
+
 	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "requests": reqs})
 }
 
@@ -1764,20 +1988,24 @@ func (s *Server) handleApproveDomainRequest(w http.ResponseWriter, r *http.Reque
 	suffix := "/approve"
 	idStr := strings.TrimPrefix(strings.TrimSuffix(r.URL.Path, suffix), prefix)
 	idStr = strings.TrimSuffix(idStr, "/")
+
 	id, err := strconv.Atoi(idStr)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, apiError("invalid request id"))
 		return
 	}
+
 	dr, err := s.db.GetDomainRequest(id)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, apiError(err.Error()))
 		return
 	}
+
 	if dr == nil {
 		writeJSON(w, http.StatusNotFound, apiError("request not found"))
 		return
 	}
+
 	if _, err := s.st.AddRestricted(dr.Domain); err != nil {
 		// if already exists, still approve
 		if !strings.Contains(err.Error(), "already") {
@@ -1785,7 +2013,9 @@ func (s *Server) handleApproveDomainRequest(w http.ResponseWriter, r *http.Reque
 			return
 		}
 	}
+
 	_ = s.db.UpdateDomainRequestStatus(id, "approved")
+
 	writeJSON(w, http.StatusOK, apiMessage("domain approved and proxied"))
 }
 
@@ -1794,21 +2024,26 @@ func (s *Server) handleRejectDomainRequest(w http.ResponseWriter, r *http.Reques
 	suffix := "/reject"
 	idStr := strings.TrimPrefix(strings.TrimSuffix(r.URL.Path, suffix), prefix)
 	idStr = strings.TrimSuffix(idStr, "/")
+
 	id, err := strconv.Atoi(idStr)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, apiError("invalid request id"))
 		return
 	}
+
 	dr, err := s.db.GetDomainRequest(id)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, apiError(err.Error()))
 		return
 	}
+
 	if dr == nil {
 		writeJSON(w, http.StatusNotFound, apiError("request not found"))
 		return
 	}
+
 	_ = s.db.UpdateDomainRequestStatus(id, "rejected")
+
 	writeJSON(w, http.StatusOK, apiMessage("request rejected"))
 }
 
@@ -1825,6 +2060,7 @@ func (s *Server) requireAdmin(next http.HandlerFunc) http.HandlerFunc {
 			writeJSON(w, http.StatusForbidden, apiError("admin access required"))
 			return
 		}
+
 		next(w, r)
 	}
 }
@@ -1858,6 +2094,7 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		} else if req.SNI.FragmentSize > 64 {
 			req.SNI.FragmentSize = 64
 		}
+
 		if req.SNI.FragmentDelayMs < 0 {
 			req.SNI.FragmentDelayMs = 0
 		} else if req.SNI.FragmentDelayMs > 100 {
@@ -1894,10 +2131,12 @@ func (s *Server) saveConfigLocked(sniCfg config.SNIConfig, dnsCfg config.DNSConf
 	if err != nil {
 		return err
 	}
+
 	var root map[string]interface{}
 	if err := yaml.Unmarshal(b, &root); err != nil {
 		return err
 	}
+
 	if root == nil {
 		root = make(map[string]interface{})
 	}
@@ -1916,6 +2155,7 @@ func (s *Server) saveConfigLocked(sniCfg config.SNIConfig, dnsCfg config.DNSConf
 	if err != nil {
 		return err
 	}
+
 	return fileutil.AtomicWrite(s.cfgPath, out)
 }
 
@@ -1932,7 +2172,7 @@ func apiError(msg string) map[string]interface{} {
 	return map[string]interface{}{"ok": false, "error": msg}
 }
 
-func apiErrorCode(msg string, code string) map[string]interface{} {
+func apiErrorCode(msg, code string) map[string]interface{} {
 	return map[string]interface{}{"ok": false, "error": msg, "code": code}
 }
 

@@ -54,9 +54,9 @@ func levelText(level slog.Level) string {
 //
 //	2026-08-19 04:10:05  INFO  kairo: starting host=dns.example.com
 type Handler struct {
-	mu   *sync.Mutex
-	w    io.Writer
-	opts slog.HandlerOptions
+	mu    *sync.Mutex
+	w     io.Writer
+	opts  slog.HandlerOptions
 	attrs []slog.Attr
 }
 
@@ -65,6 +65,7 @@ func New(w io.Writer, opts *slog.HandlerOptions) slog.Handler {
 	if opts == nil {
 		opts = &slog.HandlerOptions{}
 	}
+
 	return &Handler{
 		mu:   &sync.Mutex{},
 		w:    w,
@@ -77,6 +78,7 @@ func New(w io.Writer, opts *slog.HandlerOptions) slog.Handler {
 // verbosity.
 func Setup() *slog.Logger {
 	level := slog.LevelInfo
+
 	switch strings.ToLower(os.Getenv("KAIRO_LOG_LEVEL")) {
 	case "debug":
 		level = slog.LevelDebug
@@ -88,6 +90,7 @@ func Setup() *slog.Logger {
 
 	logger := slog.New(New(os.Stderr, &slog.HandlerOptions{Level: level}))
 	slog.SetDefault(logger)
+
 	return logger
 }
 
@@ -116,32 +119,39 @@ func (h *Handler) Handle(_ context.Context, r slog.Record) error {
 	// Prefix each attribute group with its group name, in order.
 	attrs := make([]slog.Attr, 0, len(h.attrs)+r.NumAttrs())
 	attrs = append(attrs, h.attrs...)
+
 	r.Attrs(func(a slog.Attr) bool {
 		attrs = append(attrs, a)
 		return true
 	})
+
 	for _, a := range attrs {
 		if a.Key == "" {
 			continue
 		}
+
 		b.WriteByte(' ')
 		b.WriteString(blue)
 		b.WriteString(a.Key)
 		b.WriteString(reset)
 		b.WriteByte('=')
-		b.WriteString(fmt.Sprintf("%v", a.Value.Any()))
+		fmt.Fprintf(&b, "%v", a.Value.Any())
 	}
+
 	b.WriteByte('\n')
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
+
 	_, err := io.WriteString(h.w, b.String())
+
 	return err
 }
 
 func (h *Handler) WithAttrs(attrs []slog.Attr) slog.Handler {
 	cp := *h
 	cp.attrs = append(cp.attrs, attrs...)
+
 	return &cp
 }
 
@@ -164,4 +174,3 @@ func Fatal(err error, args ...any) {
 	slog.Error("fatal", append([]any{"error", err}, args...)...)
 	os.Exit(1)
 }
-

@@ -2,13 +2,12 @@ package config
 
 import (
 	"fmt"
+	"kairo/internal/fileutil"
 	"os"
 	"sort"
 	"strings"
 
 	"gopkg.in/yaml.v3"
-
-	"kairo/internal/fileutil"
 )
 
 // Migrate brings an existing YAML config file up to the current schema by
@@ -51,6 +50,7 @@ func Migrate(path string) error {
 	if err := yaml.Unmarshal(out, &cfg); err != nil {
 		return fmt.Errorf("parse migrated config: %w", err)
 	}
+
 	if err := NormalizeAndValidate(&cfg); err != nil {
 		return fmt.Errorf("migrated config is invalid: %w", err)
 	}
@@ -62,6 +62,7 @@ func Migrate(path string) error {
 	sort.Strings(added)
 	fmt.Printf("migrate: %s updated (%d setting(s) added): %s\n",
 		path, len(added), strings.Join(added, ", "))
+
 	return nil
 }
 
@@ -73,13 +74,16 @@ func migrationDefaults() (map[string]interface{}, error) {
 	if err != nil {
 		return nil, fmt.Errorf("encode defaults: %w", err)
 	}
+
 	m := make(map[string]interface{})
 	if err := yaml.Unmarshal(b, &m); err != nil {
 		return nil, fmt.Errorf("parse defaults: %w", err)
 	}
+
 	for _, k := range []string{"host", "host_backend", "vps_ip", "vps_ipv6", "api_key", "policy", "ip_source"} {
 		delete(m, k)
 	}
+
 	return m, nil
 }
 
@@ -92,8 +96,10 @@ func mergeInto(dst map[string]interface{}, key string, def interface{}) {
 				mergeInto(dm, k, v)
 			}
 		}
+
 		return
 	}
+
 	if _, ok := dst[key]; !ok {
 		dst[key] = def
 	}
@@ -103,21 +109,26 @@ func mergeInto(dst map[string]interface{}, key string, def interface{}) {
 // so the user can see exactly what an upgrade is going to add.
 func missingPaths(defaults, existing map[string]interface{}, prefix string) []string {
 	var out []string
+
 	for key, def := range defaults {
 		path := key
 		if prefix != "" {
 			path = prefix + "." + key
 		}
+
 		ev, ok := existing[key]
 		if !ok {
 			out = append(out, path)
 			continue
 		}
+
 		dm, ok1 := def.(map[string]interface{})
+
 		em, ok2 := ev.(map[string]interface{})
 		if ok1 && ok2 {
 			out = append(out, missingPaths(dm, em, path)...)
 		}
 	}
+
 	return out
 }

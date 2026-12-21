@@ -7,25 +7,25 @@ var blockedTargetNets []*net.IPNet
 
 func init() {
 	prefixes := []string{
-		"0.0.0.0/8",          // Current network (RFC 1122)
-		"10.0.0.0/8",         // Private-use networks (RFC 1918)
-		"100.64.0.0/10",      // Shared Address Space / CGNAT (RFC 6598)
-		"127.0.0.0/8",        // Loopback (RFC 1122)
-		"169.254.0.0/16",     // Link-Local + Cloud Metadata (AWS/GCP/DO/Hetzner)
-		"172.16.0.0/12",      // Private-use networks (RFC 1918)
-		"192.0.0.0/24",       // IETF Protocol Assignments
-		"192.0.2.0/24",       // TEST-NET-1 (RFC 5737)
-		"192.168.0.0/16",     // Private-use networks (RFC 1918)
-		"198.18.0.0/15",      // Benchmarking (RFC 2544)
-		"198.51.100.0/24",    // TEST-NET-2 (RFC 5737)
-		"203.0.113.0/24",     // TEST-NET-3 (RFC 5737)
-		"224.0.0.0/4",        // Multicast (RFC 5771)
-		"240.0.0.0/4",        // Reserved / Broadcast
-		"::/128",             // Unspecified
-		"::1/128",            // Loopback
-		"fc00::/7",           // Unique Local (IPv6 RFC 4193)
-		"fe80::/10",          // Link-Local (IPv6)
-		"ff00::/8",           // Multicast (IPv6)
+		"0.0.0.0/8",       // Current network (RFC 1122)
+		"10.0.0.0/8",      // Private-use networks (RFC 1918)
+		"100.64.0.0/10",   // Shared Address Space / CGNAT (RFC 6598)
+		"127.0.0.0/8",     // Loopback (RFC 1122)
+		"169.254.0.0/16",  // Link-Local + Cloud Metadata (AWS/GCP/DO/Hetzner)
+		"172.16.0.0/12",   // Private-use networks (RFC 1918)
+		"192.0.0.0/24",    // IETF Protocol Assignments
+		"192.0.2.0/24",    // TEST-NET-1 (RFC 5737)
+		"192.168.0.0/16",  // Private-use networks (RFC 1918)
+		"198.18.0.0/15",   // Benchmarking (RFC 2544)
+		"198.51.100.0/24", // TEST-NET-2 (RFC 5737)
+		"203.0.113.0/24",  // TEST-NET-3 (RFC 5737)
+		"224.0.0.0/4",     // Multicast (RFC 5771)
+		"240.0.0.0/4",     // Reserved / Broadcast
+		"::/128",          // Unspecified
+		"::1/128",         // Loopback
+		"fc00::/7",        // Unique Local (IPv6 RFC 4193)
+		"fe80::/10",       // Link-Local (IPv6)
+		"ff00::/8",        // Multicast (IPv6)
 	}
 	for _, p := range prefixes {
 		if _, ipnet, err := net.ParseCIDR(p); err == nil {
@@ -40,14 +40,17 @@ func IsBlockedTargetIP(ip net.IP) bool {
 	if ip == nil {
 		return true
 	}
+
 	if ip4 := ip.To4(); ip4 != nil {
 		ip = ip4
 	}
+
 	for _, ipnet := range blockedTargetNets {
 		if ipnet.Contains(ip) {
 			return true
 		}
 	}
+
 	return false
 }
 
@@ -57,6 +60,7 @@ func RemoteIPAddr(addr net.Addr) net.IP {
 	if addr == nil {
 		return nil
 	}
+
 	return ParseHostIP(addr.String())
 }
 
@@ -66,6 +70,7 @@ func ParseHostIP(hostport string) net.IP {
 	if err != nil {
 		return net.ParseIP(hostport)
 	}
+
 	return net.ParseIP(host)
 }
 
@@ -74,9 +79,11 @@ func ParseIPOrCIDR(s string) (net.IP, *net.IPNet, error) {
 	if _, ipnet, err := net.ParseCIDR(s); err == nil {
 		return nil, ipnet, nil
 	}
+
 	if ip := net.ParseIP(s); ip != nil {
 		return ip, nil, nil
 	}
+
 	return nil, nil, net.InvalidAddrError("invalid IP or CIDR: " + s)
 }
 
@@ -86,10 +93,12 @@ func NormalizeIPOrCIDR(s string) (canonical string, isCIDR bool, err error) {
 	if err == nil {
 		return ipnet.String(), true, nil
 	}
+
 	ip := net.ParseIP(s)
 	if ip != nil {
 		return ip.String(), false, nil
 	}
+
 	return "", false, net.InvalidAddrError("invalid IP or CIDR: " + s)
 }
 
@@ -98,12 +107,15 @@ func IPMatches(clientIP net.IP, target string) bool {
 	if clientIP == nil {
 		return false
 	}
+
 	if _, ipnet, err := net.ParseCIDR(target); err == nil {
 		return ipnet.Contains(clientIP)
 	}
+
 	if tip := net.ParseIP(target); tip != nil {
 		return tip.Equal(clientIP)
 	}
+
 	return false
 }
 
@@ -113,10 +125,12 @@ func CIDRContainsIP(cidrStr, ipStr string) bool {
 	if err != nil {
 		return false
 	}
+
 	ip := net.ParseIP(ipStr)
 	if ip == nil {
 		return false
 	}
+
 	return ipnet.Contains(ip)
 }
 
@@ -126,6 +140,7 @@ func CIDRContainsCIDR(parentCIDR, childCIDR string) bool {
 	if err != nil {
 		return false
 	}
+
 	_, childNet, err := net.ParseCIDR(childCIDR)
 	if err != nil {
 		return false
@@ -134,11 +149,14 @@ func CIDRContainsCIDR(parentCIDR, childCIDR string) bool {
 	if !parentNet.Contains(childNet.IP) {
 		return false
 	}
+
 	childOnes, childBits := childNet.Mask.Size()
+
 	parentOnes, parentBits := parentNet.Mask.Size()
 	if childBits != parentBits {
 		return false
 	}
+
 	return childOnes >= parentOnes
 }
 
@@ -149,18 +167,21 @@ func CIDRHostCount(s string) int64 {
 		if ip := net.ParseIP(s); ip != nil {
 			return 1
 		}
+
 		return 0
 	}
+
 	ones, bits := ipnet.Mask.Size()
 	if bits-ones >= 62 {
 		return 1 << 62 // cap huge IPv6 ranges
 	}
+
 	return 1 << uint(bits-ones)
 }
 
 // FindOverlap checks whether candidate (IP or CIDR) conflicts with any existing entry.
 // Returns conflictType ("exact", "covered_by_cidr", "encompasses_existing") and the conflicting entry.
-func FindOverlap(existing []string, candidate string) (conflictType string, conflictingEntry string) {
+func FindOverlap(existing []string, candidate string) (conflictType, conflictingEntry string) {
 	candNorm, candIsCIDR, err := NormalizeIPOrCIDR(candidate)
 	if err != nil {
 		return "", ""
@@ -171,9 +192,11 @@ func FindOverlap(existing []string, candidate string) (conflictType string, conf
 		if err != nil {
 			continue
 		}
+
 		if candNorm == exNorm {
 			return "exact", exNorm
 		}
+
 		if exIsCIDR && !candIsCIDR {
 			if CIDRContainsIP(exNorm, candNorm) {
 				return "covered_by_cidr", exNorm
@@ -182,6 +205,7 @@ func FindOverlap(existing []string, candidate string) (conflictType string, conf
 			if CIDRContainsCIDR(exNorm, candNorm) {
 				return "covered_by_cidr", exNorm
 			}
+
 			if CIDRContainsCIDR(candNorm, exNorm) {
 				return "encompasses_existing", exNorm
 			}
@@ -191,5 +215,6 @@ func FindOverlap(existing []string, candidate string) (conflictType string, conf
 			}
 		}
 	}
+
 	return "", ""
 }

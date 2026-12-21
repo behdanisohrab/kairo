@@ -7,16 +7,6 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
-	"log/slog"
-	"net"
-	"os"
-	"os/signal"
-	"path/filepath"
-	"syscall"
-	"time"
-
-	"github.com/alecthomas/kong"
-
 	"kairo/internal/acme"
 	"kairo/internal/config"
 	"kairo/internal/database"
@@ -26,6 +16,15 @@ import (
 	"kairo/internal/sni"
 	"kairo/internal/state"
 	"kairo/internal/version"
+	"log/slog"
+	"net"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+	"time"
+
+	"github.com/alecthomas/kong"
 )
 
 // CLI declares the command tree. Kong maps this struct directly onto the
@@ -47,6 +46,7 @@ type configFlag struct {
 
 func main() {
 	cli := CLI{}
+
 	logx.Setup()
 
 	ctx := kong.Parse(&cli,
@@ -73,6 +73,7 @@ func seedAllowlistCache(st *state.State, db *database.DB, adminUserID int) {
 	if err != nil {
 		slog.Error("seeding allowlist cache failed", "error", err)
 	}
+
 	st.SeedAllowed(ips)
 	st.PersistIP = func(ip net.IP) error {
 		_, err := db.AddUserIPIfAbsent(adminUserID, ip.String())
@@ -108,6 +109,7 @@ func (r *RunCmd) Run() error {
 	if err := db.EnsureAdmin("admin", cfg.AdminPassword); err != nil {
 		return fmt.Errorf("ensure admin user: %w", err)
 	}
+
 	slog.Info("admin user ready")
 
 	admin, err := db.GetUserByUsername("admin")
@@ -127,6 +129,7 @@ func (r *RunCmd) Run() error {
 	go func() {
 		ticker := time.NewTicker(1 * time.Hour)
 		defer ticker.Stop()
+
 		for {
 			select {
 			case <-ticker.C:
@@ -142,6 +145,7 @@ func (r *RunCmd) Run() error {
 	if err != nil {
 		return err
 	}
+
 	seedAllowlistCache(st, db, admin.ID)
 
 	go st.Watch(ctx)
@@ -166,6 +170,7 @@ func (r *RunCmd) Run() error {
 	go srv.StartHTTP()
 	go srv.StartMetrics()
 	go sni.Start(cfg, st, m, handler, getCert, db)
+
 	if renew != nil {
 		go renew(ctx)
 	}
@@ -174,6 +179,7 @@ func (r *RunCmd) Run() error {
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
 	<-sig
 	slog.Info("shutting down")
+
 	return nil
 }
 
@@ -188,9 +194,11 @@ func certSource(ctx context.Context, cfg *config.Config) (server.GetCertificate,
 		if err != nil {
 			return nil, nil, err
 		}
+
 		if err := am.Ensure(ctx); err != nil {
 			slog.Error("acme: initial certificate obtain failed, will retry on demand", "domain", cfg.Host, "error", err)
 		}
+
 		return am.GetCertificate, am.Run, nil
 	}
 
@@ -199,8 +207,10 @@ func certSource(ctx context.Context, cfg *config.Config) (server.GetCertificate,
 		if err != nil {
 			return nil, nil, fmt.Errorf("load tls certificate: %w", err)
 		}
+
 		cer.Leaf, _ = x509.ParseCertificate(cer.Certificate[0])
 		getCert := func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return &cer, nil }
+
 		return getCert, nil, nil
 	}
 
@@ -216,14 +226,17 @@ func (g *GenIPsCmd) Run() error {
 	if err != nil {
 		return err
 	}
+
 	db, err := openDB(cfg.DataDir)
 	if err != nil {
 		return fmt.Errorf("open database: %w", err)
 	}
 	defer db.Close()
+
 	if err := db.EnsureAdmin("admin", cfg.AdminPassword); err != nil {
 		return fmt.Errorf("ensure admin user: %w", err)
 	}
+
 	admin, err := db.GetUserByUsername("admin")
 	if err != nil || admin == nil {
 		return fmt.Errorf("resolve admin user: %v", err)
@@ -233,12 +246,16 @@ func (g *GenIPsCmd) Run() error {
 	if err != nil {
 		return err
 	}
+
 	seedAllowlistCache(st, db, admin.ID)
+
 	added, failed, err := st.GenerateIPs()
 	if err != nil {
 		return err
 	}
+
 	slog.Info("ip-source allowlist updated", "added", added, "unresolved", failed)
+
 	return nil
 }
 
@@ -260,9 +277,11 @@ func (m *MigrateCmd) Run() error {
 	if path == "" {
 		path = "config.yaml"
 	}
+
 	if err := config.Migrate(path); err != nil {
 		return err
 	}
+
 	cfg, err := config.Load(path)
 	if err == nil {
 		db, err := openDB(cfg.DataDir)
@@ -270,12 +289,15 @@ func (m *MigrateCmd) Run() error {
 			return fmt.Errorf("open database: %w", err)
 		}
 		defer db.Close()
+
 		applied, err := db.AppliedMigrations()
 		if err != nil {
 			return fmt.Errorf("get applied migrations: %w", err)
 		}
+
 		fmt.Printf("migrate: database schema is up to date (%d migrations recorded in schema_migrations)\n", len(applied))
 	}
+
 	return nil
 }
 

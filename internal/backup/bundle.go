@@ -59,5 +59,6 @@ func Summarize(b *Bundle) Summary {
 	s.IPs = len(b.Tables["user_allowed_ips"])
 	s.DNSRules = len(b.Tables["dns_forward_rules"])
 	s.DomainRequests = len(b.Tables["domain_requests"])
+
 	return s
 }

@@ -2,6 +2,10 @@ package server
 
 import (
 	"io"
+	"kairo/internal/config"
+	"kairo/internal/database"
+	"kairo/internal/metrics"
+	"kairo/internal/state"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -10,22 +14,20 @@ import (
 
 	"github.com/miekg/dns"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
-
-	"kairo/internal/config"
-	"kairo/internal/database"
-	"kairo/internal/metrics"
-	"kairo/internal/state"
 )
 
 func newTestServer(t *testing.T) (*Server, *state.State) {
 	t.Helper()
 	dir := t.TempDir()
+
 	st, err := state.NewState(&config.Config{DataDir: dir})
 	if err != nil {
 		t.Fatalf("NewState: %v", err)
 	}
+
 	m := metrics.New(func() int { return st.AllowedCount() }, func() int { return st.RestrictedCount() })
 	srv := New(&config.Config{VPSIP: "203.0.113.10", TTL: 60}, st, "test", m, nil)
+
 	return srv, st
 }
 
@@ -34,6 +36,7 @@ func TestProcessQuerySplitRouting(t *testing.T) {
 	if !st.AddAllowed(net.ParseIP("198.51.100.7")) {
 		t.Fatal("AddAllowed: IP reported as not new")
 	}
+
 	if _, err := st.AddRestricted("youtube.com"); err != nil {
 		t.Fatalf("AddRestricted: %v", err)
 	}
@@ -41,6 +44,7 @@ func TestProcessQuerySplitRouting(t *testing.T) {
 	newQuery := func(name string, qtype uint16) *dns.Msg {
 		m := new(dns.Msg)
 		m.SetQuestion(name, qtype)
+
 		return m
 	}
 
@@ -52,16 +56,20 @@ func TestProcessQuerySplitRouting(t *testing.T) {
 		if resp.Rcode != dns.RcodeSuccess {
 			t.Fatalf("rcode = %v, want success", resp.Rcode)
 		}
+
 		if len(resp.Answer) != 1 {
 			t.Fatalf("answers = %d, want 1", len(resp.Answer))
 		}
+
 		a, ok := resp.Answer[0].(*dns.A)
 		if !ok {
 			t.Fatalf("answer is %T, want *dns.A", resp.Answer[0])
 		}
+
 		if a.A.String() != srv.cfg.VPSIP {
 			t.Errorf("A = %s, want %s", a.A, srv.cfg.VPSIP)
 		}
+
 		if opt := resp.IsEdns0(); opt == nil {
 			t.Errorf("expected EDNS0 OPT RR in split DNS answer, but none found")
 		}
@@ -72,9 +80,11 @@ func TestProcessQuerySplitRouting(t *testing.T) {
 		if resp.Rcode != dns.RcodeSuccess {
 			t.Fatalf("rcode = %v, want success", resp.Rcode)
 		}
+
 		if len(resp.Answer) != 0 {
 			t.Fatalf("answers = %d, want 0 (NODATA)", len(resp.Answer))
 		}
+
 		if opt := resp.IsEdns0(); opt == nil {
 			t.Errorf("expected EDNS0 OPT RR in HTTPS NODATA answer")
 		}
@@ -85,6 +95,7 @@ func TestProcessQuerySplitRouting(t *testing.T) {
 		if resp.Rcode != dns.RcodeSuccess {
 			t.Fatalf("rcode = %v, want success", resp.Rcode)
 		}
+
 		if len(resp.Answer) != 0 {
 			t.Fatalf("answers = %d, want 0 (NODATA)", len(resp.Answer))
 		}
@@ -98,13 +109,16 @@ func TestProcessQuerySplitRouting(t *testing.T) {
 		if resp.Rcode != dns.RcodeSuccess {
 			t.Fatalf("rcode = %v, want success", resp.Rcode)
 		}
+
 		if len(resp.Answer) != 1 {
 			t.Fatalf("answers = %d, want 1", len(resp.Answer))
 		}
+
 		aaaa, ok := resp.Answer[0].(*dns.AAAA)
 		if !ok {
 			t.Fatalf("answer is %T, want *dns.AAAA", resp.Answer[0])
 		}
+
 		if aaaa.AAAA.String() != "2001:db8::1" {
 			t.Errorf("AAAA = %s, want 2001:db8::1", aaaa.AAAA)
 		}
@@ -112,6 +126,7 @@ func TestProcessQuerySplitRouting(t *testing.T) {
 
 	t.Run("allowlisted IPv6 client is allowed", func(t *testing.T) {
 		clientIPv6 := net.ParseIP("2001:db8:ffff::42")
+
 		st.AddAllowed(clientIPv6)
 		defer st.RemoveAllowed(clientIPv6)
 
@@ -119,6 +134,7 @@ func TestProcessQuerySplitRouting(t *testing.T) {
 		if resp.Rcode != dns.RcodeSuccess || len(resp.Answer) != 1 {
 			t.Fatalf("IPv6 client query failed: rcode=%v answers=%d", resp.Rcode, len(resp.Answer))
 		}
+
 		a, ok := resp.Answer[0].(*dns.A)
 		if !ok || a.A.String() != srv.cfg.VPSIP {
 			t.Fatalf("IPv6 client answer = %v, want %s", resp.Answer, srv.cfg.VPSIP)
@@ -128,13 +144,16 @@ func TestProcessQuerySplitRouting(t *testing.T) {
 	t.Run("disallowed client never receives the VPS IP", func(t *testing.T) {
 		// Point upstream at a dead resolver so the answer cannot be the VPS IP.
 		srv.cfg.Upstream = []string{"127.0.0.1:9"}
+
 		resp := srv.processQuery(newQuery("youtube.com.", dns.TypeA), disallowed)
 		if resp.Rcode != dns.RcodeServerFailure {
 			t.Fatalf("rcode = %v, want servfail", resp.Rcode)
 		}
+
 		if len(resp.Answer) != 0 {
 			t.Fatalf("disallowed client must not receive a VPS IP answer, got %d answers", len(resp.Answer))
 		}
+
 		resp = srv.processQuery(newQuery("google.com.", dns.TypeA), disallowed)
 		if resp.Rcode != dns.RcodeServerFailure {
 			t.Fatalf("non-restricted query rcode = %v, want servfail (upstream unreachable)", resp.Rcode)
@@ -146,18 +165,22 @@ func TestProcessQuerySplitRouting(t *testing.T) {
 		// servfail with zero answers — anything carrying the VPS IP means the
 		// split branch fired for a direct-mode name.
 		srv.cfg.Upstream = []string{"127.0.0.1:9"}
+
 		if _, err := st.AddDirect("youtube.com"); err != nil {
 			t.Fatalf("AddDirect: %v", err)
 		}
+
 		resp := srv.processQuery(newQuery("www.youtube.com.", dns.TypeA), allowed)
 		for _, rr := range resp.Answer {
 			if a, ok := rr.(*dns.A); ok && a.A.String() == srv.cfg.VPSIP {
 				t.Fatalf("direct-mode name must not receive the VPS IP, got %s", a.A)
 			}
 		}
+
 		if resp.Rcode != dns.RcodeServerFailure {
 			t.Errorf("rcode = %v, want servfail (upstream unreachable proves the proxy path)", resp.Rcode)
 		}
+
 		if removed, _ := st.RemoveDirect("youtube.com"); !removed {
 			t.Fatal("RemoveDirect failed during cleanup")
 		}
@@ -165,10 +188,12 @@ func TestProcessQuerySplitRouting(t *testing.T) {
 
 	t.Run("loopback is always allowed", func(t *testing.T) {
 		srv.cfg.Upstream = []string{"127.0.0.1:9"}
+
 		resp := srv.processQuery(newQuery("youtube.com.", dns.TypeA), net.ParseIP("127.0.0.1"))
 		if resp.Rcode != dns.RcodeSuccess || len(resp.Answer) != 1 {
 			t.Fatalf("loopback query failed: rcode=%v answers=%d", resp.Rcode, len(resp.Answer))
 		}
+
 		a, ok := resp.Answer[0].(*dns.A)
 		if !ok || a.A.String() != srv.cfg.VPSIP {
 			t.Fatalf("loopback answer = %v, want VPS IP", resp.Answer)
@@ -177,10 +202,12 @@ func TestProcessQuerySplitRouting(t *testing.T) {
 
 	t.Run("allowlisted client gets normal answer for non-restricted domain", func(t *testing.T) {
 		srv.cfg.Upstream = []string{"127.0.0.1:9"}
+
 		resp := srv.processQuery(newQuery("google.com.", dns.TypeA), allowed)
 		if resp.Rcode != dns.RcodeServerFailure {
 			t.Fatalf("rcode = %v, want servfail (upstream unreachable)", resp.Rcode)
 		}
+
 		if len(resp.Answer) != 0 {
 			t.Fatalf("non-restricted query must not be answered with the VPS IP")
 		}
@@ -192,6 +219,7 @@ func TestMetricsEndToEnd(t *testing.T) {
 	if !st.AddAllowed(net.ParseIP("198.51.100.7")) {
 		t.Fatal("AddAllowed: IP reported as not new")
 	}
+
 	if _, err := st.AddRestricted("youtube.com"); err != nil {
 		t.Fatalf("AddRestricted: %v", err)
 	}
@@ -205,7 +233,9 @@ func TestMetricsEndToEnd(t *testing.T) {
 		t.Fatalf("listen: %v", err)
 	}
 	defer ln.Close()
+
 	mux := http.NewServeMux()
+
 	mux.Handle("/metrics", promhttp.HandlerFor(srv.Metrics.Reg, promhttp.HandlerOpts{}))
 	go http.Serve(ln, mux)
 
@@ -214,11 +244,14 @@ func TestMetricsEndToEnd(t *testing.T) {
 		t.Fatalf("GET /metrics: %v", err)
 	}
 	defer resp.Body.Close()
+
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /metrics status = %d, want 200", resp.StatusCode)
 	}
+
 	bodyBytes, _ := io.ReadAll(resp.Body)
 	body := string(bodyBytes)
+
 	want := []string{
 		`kairo_dns_queries_total{outcome="split"`,
 		`kairo_allowlisted_clients 1`,
@@ -234,6 +267,7 @@ func TestMetricsEndToEnd(t *testing.T) {
 	rr := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
 	public.ServeHTTP(rr, req)
+
 	if rr.Code == http.StatusOK {
 		t.Fatalf("public handler must not serve /metrics, got 200")
 	}
@@ -241,16 +275,19 @@ func TestMetricsEndToEnd(t *testing.T) {
 
 func TestMetricsEndpointWorksWithNilMetrics(t *testing.T) {
 	dir := t.TempDir()
+
 	st, err := state.NewState(&config.Config{DataDir: dir})
 	if err != nil {
 		t.Fatalf("NewState: %v", err)
 	}
+
 	srv := New(&config.Config{VPSIP: "203.0.113.10", TTL: 60}, st, "test", nil, nil)
 
 	handler := srv.BuildHandler()
 	rr := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/api/status?key=x", nil)
 	handler.ServeHTTP(rr, req)
+
 	if rr.Code != http.StatusUnauthorized && rr.Code != http.StatusTooManyRequests {
 		t.Fatalf("status = %d, want 401 or 429 (nil metrics must not panic)", rr.Code)
 	}
@@ -258,6 +295,7 @@ func TestMetricsEndpointWorksWithNilMetrics(t *testing.T) {
 	rr = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodGet, "/dns-query", nil)
 	handler.ServeHTTP(rr, req)
+
 	if rr.Code != http.StatusBadRequest && rr.Code != http.StatusTooManyRequests {
 		t.Fatalf("dns-query status = %d, want 400 or 429 (nil metrics must not panic)", rr.Code)
 	}
@@ -269,6 +307,7 @@ func TestMetricsEndpointWorksWithNilMetrics(t *testing.T) {
 // admin account row.
 func TestAllowAddsIPToCallerAccount(t *testing.T) {
 	dir := t.TempDir()
+
 	db, err := database.Open(dir + "/kairo.db")
 	if err != nil {
 		t.Fatalf("open db: %v", err)
@@ -279,9 +318,11 @@ func TestAllowAddsIPToCallerAccount(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create bob: %v", err)
 	}
+
 	if err := db.EnsureAdmin("admin", "secret-password"); err != nil {
 		t.Fatalf("ensure admin: %v", err)
 	}
+
 	adminRow, err := db.GetUserByUsername("admin")
 	if err != nil || adminRow == nil {
 		t.Fatalf("resolve admin row: %v", err)
@@ -291,6 +332,7 @@ func TestAllowAddsIPToCallerAccount(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewState: %v", err)
 	}
+
 	srv := New(&config.Config{VPSIP: "203.0.113.10", TTL: 60, APIKey: "legacy-key"}, st, "test",
 		metrics.New(func() int { return st.AllowedCount() }, func() int { return st.RestrictedCount() }), nil)
 	srv.SetDB(db)
@@ -301,14 +343,17 @@ func TestAllowAddsIPToCallerAccount(t *testing.T) {
 		req := httptest.NewRequest(method, "/api/allow?ip="+ip, nil)
 		req.Header.Set("X-API-Key", key)
 		handler.ServeHTTP(rr, req)
+
 		return rr
 	}
 	rowsOf := func(id int) map[string]bool {
 		rows, _ := db.ListUserIPs(id)
+
 		out := map[string]bool{}
 		for _, r := range rows {
 			out[r.IP] = true
 		}
+
 		return out
 	}
 
@@ -316,9 +361,11 @@ func TestAllowAddsIPToCallerAccount(t *testing.T) {
 	if rr := do(http.MethodPost, bob.APIKey, "203.0.113.7"); rr.Code != http.StatusOK {
 		t.Fatalf("bob POST status = %d body = %s, want 200", rr.Code, rr.Body.String())
 	}
+
 	if !rowsOf(bob.ID)["203.0.113.7"] {
 		t.Errorf("IP missing from bob's panel-visible rows: %v", rowsOf(bob.ID))
 	}
+
 	if st.AllowedCount() != 1 {
 		t.Errorf("cache size = %d, want 1", st.AllowedCount())
 	}
@@ -332,6 +379,7 @@ func TestAllowAddsIPToCallerAccount(t *testing.T) {
 	if rr := do(http.MethodPost, "legacy-key", "198.51.100.9"); rr.Code != http.StatusOK {
 		t.Fatalf("legacy-key POST status = %d body = %s, want 200", rr.Code, rr.Body.String())
 	}
+
 	if !rowsOf(adminRow.ID)["198.51.100.9"] {
 		t.Errorf("IP missing from the real admin account rows: %v", rowsOf(adminRow.ID))
 	}
@@ -340,9 +388,11 @@ func TestAllowAddsIPToCallerAccount(t *testing.T) {
 	if rr := do(http.MethodDelete, bob.APIKey, "203.0.113.7"); rr.Code != http.StatusOK {
 		t.Fatalf("bob DELETE status = %d, want 200", rr.Code)
 	}
+
 	if len(rowsOf(bob.ID)) != 0 {
 		t.Errorf("bob rows after delete = %v, want empty", rowsOf(bob.ID))
 	}
+
 	if st.AllowedCount() != 1 {
 		t.Errorf("cache size = %d, want 1 while admin still holds an IP", st.AllowedCount())
 	}
@@ -350,11 +400,13 @@ func TestAllowAddsIPToCallerAccount(t *testing.T) {
 
 func TestClientIPHeadersAndMeIP(t *testing.T) {
 	dir := t.TempDir()
+
 	db, err := database.Open(dir + "/test.db")
 	if err != nil {
 		t.Fatalf("database.Open: %v", err)
 	}
 	defer db.Close()
+
 	alice, err := db.CreateUser("alice", "password123", "user")
 	if err != nil {
 		t.Fatalf("CreateUser: %v", err)
@@ -364,6 +416,7 @@ func TestClientIPHeadersAndMeIP(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewState: %v", err)
 	}
+
 	srv := New(&config.Config{APIKey: "legacy-key", VPSIP: "203.0.113.1"}, st, "test", nil, nil)
 	srv.SetDB(db)
 	handler := srv.BuildHandler()
@@ -422,15 +475,18 @@ func TestClientIPHeadersAndMeIP(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, "/api/me/ip", nil)
 			req.RemoteAddr = tc.remoteAddr
 			req.Header.Set("Authorization", "Bearer "+alice.APIKey)
+
 			if tc.headerKey != "" {
 				req.Header.Set(tc.headerKey, tc.headerVal)
 			}
+
 			rr := httptest.NewRecorder()
 			handler.ServeHTTP(rr, req)
 
 			if rr.Code != http.StatusOK {
 				t.Fatalf("status = %d, want 200, body = %s", rr.Code, rr.Body.String())
 			}
+
 			if !strings.Contains(rr.Body.String(), tc.wantIP) {
 				t.Errorf("body = %s, want IP %s", rr.Body.String(), tc.wantIP)
 			}
@@ -440,15 +496,19 @@ func TestClientIPHeadersAndMeIP(t *testing.T) {
 
 func TestBatchDomainsAPI(t *testing.T) {
 	srv, st := newTestServer(t)
+
 	db, err := database.Open(t.TempDir() + "/test.db")
 	if err != nil {
 		t.Fatalf("database.Open: %v", err)
 	}
 	defer db.Close()
+
 	srv.SetDB(db)
+
 	if err := db.EnsureAdmin("admin", "adminpass"); err != nil {
 		t.Fatal(err)
 	}
+
 	admin, err := db.GetUserByUsername("admin")
 	if err != nil {
 		t.Fatal(err)
@@ -461,12 +521,14 @@ func TestBatchDomainsAPI(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/api/restricted/batch", strings.NewReader(body))
 	req.Header.Set("Authorization", "Bearer "+admin.APIKey)
 	req.Header.Set("Content-Type", "application/json")
+
 	rr := httptest.NewRecorder()
 	handler.ServeHTTP(rr, req)
 
 	if rr.Code != http.StatusOK {
 		t.Fatalf("POST /api/restricted/batch status = %d, body = %s", rr.Code, rr.Body.String())
 	}
+
 	if st.RestrictedCount() != 3 {
 		t.Fatalf("RestrictedCount = %d, want 3", st.RestrictedCount())
 	}
@@ -476,12 +538,14 @@ func TestBatchDomainsAPI(t *testing.T) {
 	reqDel := httptest.NewRequest(http.MethodDelete, "/api/restricted/batch", strings.NewReader(delBody))
 	reqDel.Header.Set("Authorization", "Bearer "+admin.APIKey)
 	reqDel.Header.Set("Content-Type", "application/json")
+
 	rrDel := httptest.NewRecorder()
 	handler.ServeHTTP(rrDel, reqDel)
 
 	if rrDel.Code != http.StatusOK {
 		t.Fatalf("DELETE /api/restricted/batch status = %d, body = %s", rrDel.Code, rrDel.Body.String())
 	}
+
 	if st.RestrictedCount() != 2 {
 		t.Fatalf("RestrictedCount = %d, want 2", st.RestrictedCount())
 	}
@@ -491,12 +555,14 @@ func TestBatchDomainsAPI(t *testing.T) {
 	reqDir := httptest.NewRequest(http.MethodPost, "/api/direct/batch", strings.NewReader(dirBody))
 	reqDir.Header.Set("Authorization", "Bearer "+admin.APIKey)
 	reqDir.Header.Set("Content-Type", "application/json")
+
 	rrDir := httptest.NewRecorder()
 	handler.ServeHTTP(rrDir, reqDir)
 
 	if rrDir.Code != http.StatusOK {
 		t.Fatalf("POST /api/direct/batch status = %d, body = %s", rrDir.Code, rrDir.Body.String())
 	}
+
 	if st.DirectCount() != 2 {
 		t.Fatalf("DirectCount = %d, want 2", st.DirectCount())
 	}
@@ -506,12 +572,14 @@ func TestBatchDomainsAPI(t *testing.T) {
 	reqDelDir := httptest.NewRequest(http.MethodDelete, "/api/direct/batch", strings.NewReader(delDirBody))
 	reqDelDir.Header.Set("Authorization", "Bearer "+admin.APIKey)
 	reqDelDir.Header.Set("Content-Type", "application/json")
+
 	rrDelDir := httptest.NewRecorder()
 	handler.ServeHTTP(rrDelDir, reqDelDir)
 
 	if rrDelDir.Code != http.StatusOK {
 		t.Fatalf("DELETE /api/direct/batch status = %d, body = %s", rrDelDir.Code, rrDelDir.Body.String())
 	}
+
 	if st.DirectCount() != 1 {
 		t.Fatalf("DirectCount = %d, want 1", st.DirectCount())
 	}
@@ -541,6 +609,7 @@ func TestHTTPRouterForRestrictedDomains(t *testing.T) {
 		req.RemoteAddr = "198.51.100.99:12345"
 		req.Header.Set("X-Forwarded-For", "127.0.0.1")
 		req.Header.Set("X-Real-IP", "127.0.0.1")
+
 		rr := httptest.NewRecorder()
 		handler.ServeHTTP(rr, req)
 
@@ -555,8 +624,10 @@ func TestHTTPRouterForRestrictedDomains(t *testing.T) {
 
 		// Set up a mock backend HTTP server
 		backendHit := false
+
 		backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			backendHit = true
+
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte("proxied successfully"))
 		}))
@@ -576,6 +647,7 @@ func TestHTTPRouterForRestrictedDomains(t *testing.T) {
 		// Note: The backend port is 80 by default in ResolveTunnelAddrPort, but in our unit test,
 		// the proxy attempt verifies the allowlist check passed and attempted forwarding.
 		_ = backendHit
+
 		if rr.Code == http.StatusForbidden {
 			t.Fatalf("allowlisted client must not get 403 Forbidden")
 		}
@@ -595,15 +667,19 @@ func TestHTTPRouterForRestrictedDomains(t *testing.T) {
 
 func TestAdminSettingsEndpoints(t *testing.T) {
 	srv, _ := newTestServer(t)
+
 	db, err := database.Open(":memory:")
 	if err != nil {
 		t.Fatalf("database.Open: %v", err)
 	}
 	defer db.Close()
+
 	srv.SetDB(db)
+
 	if err := db.EnsureAdmin("admin", "adminpass"); err != nil {
 		t.Fatal(err)
 	}
+
 	admin, err := db.GetUserByUsername("admin")
 	if err != nil {
 		t.Fatal(err)
@@ -614,12 +690,14 @@ func TestAdminSettingsEndpoints(t *testing.T) {
 	// 1. GET /api/settings
 	reqGet := httptest.NewRequest(http.MethodGet, "/api/settings", nil)
 	reqGet.Header.Set("Authorization", "Bearer "+admin.APIKey)
+
 	rrGet := httptest.NewRecorder()
 	handler.ServeHTTP(rrGet, reqGet)
 
 	if rrGet.Code != http.StatusOK {
 		t.Fatalf("GET /api/settings failed: code %d, body %s", rrGet.Code, rrGet.Body.String())
 	}
+
 	if !strings.Contains(rrGet.Body.String(), `"enable_fragmentation"`) {
 		t.Errorf("expected enable_fragmentation in settings response, got %s", rrGet.Body.String())
 	}
@@ -629,6 +707,7 @@ func TestAdminSettingsEndpoints(t *testing.T) {
 	reqPost := httptest.NewRequest(http.MethodPost, "/api/settings", strings.NewReader(body))
 	reqPost.Header.Set("Authorization", "Bearer "+admin.APIKey)
 	reqPost.Header.Set("Content-Type", "application/json")
+
 	rrPost := httptest.NewRecorder()
 	handler.ServeHTTP(rrPost, reqPost)
 
@@ -639,6 +718,7 @@ func TestAdminSettingsEndpoints(t *testing.T) {
 	if srv.cfg.SNI.FragmentSize != 3 || srv.cfg.SNI.FragmentDelayMs != 7 {
 		t.Errorf("expected fragment size 3 and delay 7, got %v", srv.cfg.SNI)
 	}
+
 	if srv.cfg.DNS.ServeStale != false {
 		t.Errorf("expected serve_stale false, got true")
 	}
@@ -646,6 +726,7 @@ func TestAdminSettingsEndpoints(t *testing.T) {
 	// 3. POST /api/settings/flush-cache
 	reqFlush := httptest.NewRequest(http.MethodPost, "/api/settings/flush-cache", nil)
 	reqFlush.Header.Set("Authorization", "Bearer "+admin.APIKey)
+
 	rrFlush := httptest.NewRecorder()
 	handler.ServeHTTP(rrFlush, reqFlush)
 

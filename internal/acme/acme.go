@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"kairo/internal/config"
 	"log/slog"
 	"net"
 	"os"
@@ -25,8 +26,6 @@ import (
 	"github.com/go-acme/lego/v4/challenge/http01"
 	"github.com/go-acme/lego/v4/lego"
 	"github.com/go-acme/lego/v4/registration"
-
-	"kairo/internal/config"
 )
 
 const (
@@ -76,10 +75,12 @@ func New(domain string, cfg config.ACMEConfig) (*Manager, error) {
 	if directory == "" {
 		directory = lego.LEDirectoryProduction
 	}
+
 	renewBefore := time.Duration(cfg.RenewBeforeDays) * 24 * time.Hour
 	if renewBefore <= 0 {
 		renewBefore = 30 * 24 * time.Hour
 	}
+
 	httpListen := cfg.HTTPListen
 	if httpListen == "" {
 		httpListen = ":80"
@@ -97,9 +98,11 @@ func New(domain string, cfg config.ACMEConfig) (*Manager, error) {
 	if err := os.MkdirAll(m.storage, 0o700); err != nil {
 		return nil, fmt.Errorf("create acme storage %s: %w", m.storage, err)
 	}
+
 	if err := m.setupClient(); err != nil {
 		return nil, err
 	}
+
 	return m, nil
 }
 
@@ -110,18 +113,22 @@ func (m *Manager) setupClient() error {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("load acme account: %w", err)
 	}
+
 	if acct == nil {
 		key, err := certcrypto.GeneratePrivateKey(certcrypto.EC256)
 		if err != nil {
 			return fmt.Errorf("generate account key: %w", err)
 		}
+
 		acct = &account{Email: m.email, key: key}
 	}
+
 	m.acct = acct
 
 	lc := lego.NewConfig(acct)
 	lc.CADirURL = m.directory
 	lc.Certificate.KeyType = certcrypto.EC256
+
 	client, err := lego.NewClient(lc)
 	if err != nil {
 		return fmt.Errorf("new acme client: %w", err)
@@ -132,6 +139,7 @@ func (m *Manager) setupClient() error {
 		if err != nil {
 			return fmt.Errorf("register acme account: %w", err)
 		}
+
 		m.acct.Registration = reg
 		if err := m.saveAccount(); err != nil {
 			return err
@@ -139,8 +147,12 @@ func (m *Manager) setupClient() error {
 	}
 
 	host, port := splitHostPort(m.httpListen)
-	client.Challenge.SetHTTP01Provider(http01.NewProviderServer(host, port))
+	if err := client.Challenge.SetHTTP01Provider(http01.NewProviderServer(host, port)); err != nil {
+		return fmt.Errorf("set http-01 provider: %w", err)
+	}
+
 	m.client = client
+
 	return nil
 }
 
@@ -151,10 +163,12 @@ func (m *Manager) Ensure(ctx context.Context) error {
 	defer m.ensureMu.Unlock()
 
 	m.mu.RLock()
+
 	if m.cert != nil {
 		m.mu.RUnlock()
 		return nil
 	}
+
 	m.mu.RUnlock()
 
 	if err := m.loadStored(); err == nil {
@@ -163,14 +177,17 @@ func (m *Manager) Ensure(ctx context.Context) error {
 	}
 
 	slog.Info("acme: obtaining certificate", "domain", m.domain, "email", m.email)
+
 	privKey, err := certcrypto.GeneratePrivateKey(certcrypto.EC256)
 	if err != nil {
 		return fmt.Errorf("generate certificate key: %w", err)
 	}
+
 	res, err := m.obtain(ctx, privKey)
 	if err != nil {
 		return fmt.Errorf("obtain certificate: %w", err)
 	}
+
 	return m.storeResult(res)
 }
 
@@ -180,16 +197,21 @@ func (m *Manager) GetCertificate(_ *tls.ClientHelloInfo) (*tls.Certificate, erro
 	m.mu.RLock()
 	cert := m.cert
 	m.mu.RUnlock()
+
 	if cert != nil {
 		return cert, nil
 	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
+
 	if err := m.Ensure(ctx); err != nil {
 		return nil, err
 	}
+
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+
 	return m.cert, nil
 }
 
@@ -198,6 +220,7 @@ func (m *Manager) GetCertificate(_ *tls.ClientHelloInfo) (*tls.Certificate, erro
 func (m *Manager) Run(ctx context.Context) {
 	ticker := time.NewTicker(renewCheckInterval)
 	defer ticker.Stop()
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -205,6 +228,7 @@ func (m *Manager) Run(ctx context.Context) {
 		case <-ticker.C:
 			if m.NeedsRenewal() {
 				slog.Info("acme: certificate nearing expiry, renewing", "domain", m.domain)
+
 				if err := m.Renew(ctx); err != nil {
 					slog.Error("acme: renewal failed", "domain", m.domain, "error", err)
 				}
@@ -219,12 +243,15 @@ func (m *Manager) NeedsRenewal() bool {
 	m.mu.RLock()
 	cert := m.cert
 	m.mu.RUnlock()
+
 	if cert == nil {
 		return true
 	}
+
 	if cert.Leaf == nil {
 		return true
 	}
+
 	return time.Until(cert.Leaf.NotAfter) < m.renewBefore
 }
 
@@ -237,6 +264,7 @@ func (m *Manager) Renew(ctx context.Context) error {
 	m.mu.RLock()
 	privKey := m.privKey
 	m.mu.RUnlock()
+
 	if privKey == nil {
 		return m.Ensure(ctx)
 	}
@@ -245,6 +273,7 @@ func (m *Manager) Renew(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("renew certificate: %w", err)
 	}
+
 	return m.storeResult(res)
 }
 
@@ -272,13 +301,16 @@ func (m *Manager) storeResult(res *certificate.Resource) error {
 	if err := os.WriteFile(m.path(certFile), res.Certificate, 0o600); err != nil {
 		return fmt.Errorf("write certificate: %w", err)
 	}
+
 	if err := os.WriteFile(m.path(keyFile), res.PrivateKey, 0o600); err != nil {
 		return fmt.Errorf("write certificate key: %w", err)
 	}
+
 	cer, err := tls.X509KeyPair(res.Certificate, res.PrivateKey)
 	if err != nil {
 		return fmt.Errorf("load obtained certificate: %w", err)
 	}
+
 	cer.Leaf, _ = x509.ParseCertificate(cer.Certificate[0])
 
 	m.mu.Lock()
@@ -286,6 +318,7 @@ func (m *Manager) storeResult(res *certificate.Resource) error {
 	m.privKey, _ = certcrypto.ParsePEMPrivateKey(res.PrivateKey)
 	m.mu.Unlock()
 	slog.Info("acme: certificate ready", "domain", m.domain)
+
 	return nil
 }
 
@@ -295,23 +328,29 @@ func (m *Manager) loadStored() error {
 	if err != nil {
 		return err
 	}
+
 	keyPEM, err := os.ReadFile(m.path(keyFile))
 	if err != nil {
 		return err
 	}
+
 	cer, err := tls.X509KeyPair(certPEM, keyPEM)
 	if err != nil {
 		return fmt.Errorf("load stored certificate: %w", err)
 	}
+
 	cer.Leaf, _ = x509.ParseCertificate(cer.Certificate[0])
+
 	privKey, err := certcrypto.ParsePEMPrivateKey(keyPEM)
 	if err != nil {
 		return fmt.Errorf("parse stored key: %w", err)
 	}
+
 	m.mu.Lock()
 	m.cert = &cer
 	m.privKey = privKey
 	m.mu.Unlock()
+
 	return nil
 }
 
@@ -321,15 +360,18 @@ func (m *Manager) loadAccount() (*account, error) {
 	if err != nil {
 		return nil, err
 	}
+
 	key, err := certcrypto.ParsePEMPrivateKey(keyPEM)
 	if err != nil {
 		return nil, fmt.Errorf("parse account key: %w", err)
 	}
+
 	a := &account{key: key}
 	if data, err := os.ReadFile(m.path(accountFile)); err == nil {
 		_ = json.Unmarshal(data, a)
 		a.key = key
 	}
+
 	return a, nil
 }
 
@@ -339,13 +381,16 @@ func (m *Manager) saveAccount() error {
 	if err := os.WriteFile(m.path(accountKeyFile), keyPEM, 0o600); err != nil {
 		return fmt.Errorf("write account key: %w", err)
 	}
+
 	data, err := json.Marshal(m.acct)
 	if err != nil {
 		return fmt.Errorf("encode account: %w", err)
 	}
+
 	if err := os.WriteFile(m.path(accountFile), data, 0o600); err != nil {
 		return fmt.Errorf("write account: %w", err)
 	}
+
 	return nil
 }
 
@@ -358,5 +403,6 @@ func splitHostPort(addr string) (host, port string) {
 	if err != nil {
 		return "", strings.TrimPrefix(addr, ":")
 	}
+
 	return host, port
 }

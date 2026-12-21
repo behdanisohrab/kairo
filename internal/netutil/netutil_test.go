@@ -6,6 +6,7 @@ func TestCIDRHelpers(t *testing.T) {
 	if !CIDRContainsIP("192.168.1.0/24", "192.168.1.50") {
 		t.Errorf("expected 192.168.1.50 to be in 192.168.1.0/24")
 	}
+
 	if CIDRContainsIP("192.168.1.0/24", "192.168.2.1") {
 		t.Errorf("expected 192.168.2.1 NOT to be in 192.168.1.0/24")
 	}
@@ -13,6 +14,7 @@ func TestCIDRHelpers(t *testing.T) {
 	if !CIDRContainsCIDR("10.0.0.0/16", "10.0.5.0/24") {
 		t.Errorf("expected 10.0.5.0/24 to be enclosed in 10.0.0.0/16")
 	}
+
 	if CIDRContainsCIDR("10.0.5.0/24", "10.0.0.0/16") {
 		t.Errorf("expected 10.0.0.0/16 NOT to be enclosed in 10.0.5.0/24")
 	}

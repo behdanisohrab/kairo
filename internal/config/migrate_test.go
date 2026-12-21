@@ -10,23 +10,28 @@ import (
 
 func writeConfig(t *testing.T, raw string) string {
 	t.Helper()
+
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	if err := os.WriteFile(path, []byte(raw), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
+
 	return path
 }
 
 func readConfigMap(t *testing.T, path string) map[string]interface{} {
 	t.Helper()
+
 	b, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("read config: %v", err)
 	}
+
 	m := make(map[string]interface{})
 	if err := yaml.Unmarshal(b, &m); err != nil {
 		t.Fatalf("parse config: %v", err)
 	}
+
 	return m
 }
 
@@ -41,6 +46,7 @@ listen:
   dns: "127.0.0.1:53"
 data_dir: "data"
 `
+
 	path := writeConfig(t, old)
 	if err := Migrate(path); err != nil {
 		t.Fatalf("Migrate: %v", err)
@@ -51,12 +57,15 @@ data_dir: "data"
 	if v, ok := m["proxy_protocol"]; !ok || v != false {
 		t.Errorf("proxy_protocol = %v, want false", v)
 	}
+
 	if _, ok := m["rate"]; !ok {
 		t.Errorf("rate section missing after migrate")
 	}
+
 	if v, ok := m["vps_ip"]; !ok || v != "1.2.3.4" {
 		t.Errorf("vps_ip = %v, want preserved 1.2.3.4", v)
 	}
+
 	if v, ok := m["api_key"]; !ok || v != "secret" {
 		t.Errorf("api_key = %v, want preserved", v)
 	}
@@ -65,11 +74,13 @@ data_dir: "data"
 	if !ok {
 		t.Fatalf("listen not an object: %v", m["listen"])
 	}
+
 	for _, key := range []string{"dot", "https", "http"} {
 		if _, ok := listen[key]; !ok {
 			t.Errorf("listen.%s missing after migrate", key)
 		}
 	}
+
 	if v, ok := listen["dns"]; !ok || v != "127.0.0.1:53" {
 		t.Errorf("listen.dns = %v, want preserved 127.0.0.1:53", v)
 	}
@@ -84,6 +95,7 @@ upstream_dns:
 	if err := Migrate(path); err != nil {
 		t.Fatalf("Migrate: %v", err)
 	}
+
 	m := readConfigMap(t, path)
 	for _, key := range []string{"host", "host_backend"} {
 		if _, ok := m[key]; ok {
@@ -102,6 +114,7 @@ extra_setting: hello
 	if err := Migrate(path); err != nil {
 		t.Fatalf("Migrate: %v", err)
 	}
+
 	m := readConfigMap(t, path)
 	if v, ok := m["extra_setting"]; !ok || v != "hello" {
 		t.Errorf("unknown key extra_setting lost after migrate: %v", m["extra_setting"])
@@ -117,17 +130,21 @@ upstream_dns:
 	if err := Migrate(path); err != nil {
 		t.Fatalf("first migrate: %v", err)
 	}
+
 	first, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("read: %v", err)
 	}
+
 	if err := Migrate(path); err != nil {
 		t.Fatalf("second migrate: %v", err)
 	}
+
 	second, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("read: %v", err)
 	}
+
 	if string(first) != string(second) {
 		t.Errorf("no-op migrate rewrote the file")
 	}
@@ -143,6 +160,7 @@ upstream_dns:
 	if err := Migrate(path); err == nil {
 		t.Fatalf("Migrate accepted an invalid config")
 	}
+
 	if m := readConfigMap(t, path); m["api_key"] != "" {
 		t.Errorf("invalid config was written out: %v", m)
 	}

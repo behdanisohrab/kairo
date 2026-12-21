@@ -4,16 +4,15 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
-	"strings"
-	"time"
-
 	"kairo/internal/backup"
 	"kairo/internal/config"
 	"kairo/internal/fileutil"
 	"kairo/internal/resolve"
 	"kairo/internal/state"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
 )
 
 // resolveBackupPassword prefers the flag, then the KAIRO_BACKUP_PASSWORD
@@ -22,15 +21,20 @@ func resolveBackupPassword(flagValue, what string) (string, error) {
 	if flagValue != "" {
 		return flagValue, nil
 	}
+
 	if v := os.Getenv("KAIRO_BACKUP_PASSWORD"); v != "" {
 		return v, nil
 	}
+
 	fmt.Printf("Backup %s (input is visible, prefer the flag or KAIRO_BACKUP_PASSWORD): ", what)
+
 	reader := bufio.NewReader(os.Stdin)
+
 	line, err := reader.ReadString('\n')
 	if err != nil && line == "" {
 		return "", fmt.Errorf("read password: %w", err)
 	}
+
 	return strings.TrimRight(line, "\r\n"), nil
 }
 
@@ -49,6 +53,7 @@ func (b *BackupCmd) Run() error {
 	if err != nil {
 		return err
 	}
+
 	if len(password) < minBackupPassword {
 		return fmt.Errorf("passphrase must be at least %d characters", minBackupPassword)
 	}
@@ -57,6 +62,7 @@ func (b *BackupCmd) Run() error {
 	if err != nil {
 		return err
 	}
+
 	db, err := openDB(cfg.DataDir)
 	if err != nil {
 		return fmt.Errorf("open database: %w", err)
@@ -72,6 +78,7 @@ func (b *BackupCmd) Run() error {
 	if err != nil {
 		return fmt.Errorf("capture backup: %w", err)
 	}
+
 	data, err := backup.Seal([]byte(password), bundle)
 	if err != nil {
 		return fmt.Errorf("encrypt backup: %w", err)
@@ -81,6 +88,7 @@ func (b *BackupCmd) Run() error {
 	if ext := filepath.Ext(out); ext != ".kbk" {
 		out = strings.TrimSuffix(out, ext) + ".kbk"
 	}
+
 	if err := fileutil.AtomicWrite(out, data); err != nil {
 		return fmt.Errorf("write backup: %w", err)
 	}
@@ -95,6 +103,7 @@ func (b *BackupCmd) Run() error {
 	fmt.Printf("  requests:     %d domain\n", len(bundle.Tables["domain_requests"]))
 	fmt.Printf("  conn logs:    %d\n", len(bundle.Tables["connection_logs"]))
 	fmt.Printf("  config.yaml:  %s\n", map[bool]string{true: "included", false: "missing"}[bundle.ConfigYAML != ""])
+
 	return nil
 }
 
@@ -115,6 +124,7 @@ func (r *RestoreCmd) Run() error {
 	if err != nil {
 		return err
 	}
+
 	if password == "" {
 		return errors.New("empty passphrase")
 	}
@@ -123,10 +133,12 @@ func (r *RestoreCmd) Run() error {
 	if err != nil {
 		return fmt.Errorf("read backup file: %w", err)
 	}
+
 	bundle, err := backup.Open([]byte(password), data)
 	if err != nil {
 		return err
 	}
+
 	if err := backup.Validate(bundle); err != nil {
 		return err
 	}
@@ -135,9 +147,12 @@ func (r *RestoreCmd) Run() error {
 	fmt.Printf("contains: %d users, %d IPs, %d restricted / %d direct domains, %d connection logs\n",
 		len(bundle.Tables["users"]), len(bundle.Tables["user_allowed_ips"]),
 		len(bundle.Domains), len(bundle.Direct), len(bundle.Tables["connection_logs"]))
+
 	if !r.Force {
 		fmt.Print("This REPLACES all current users, IPs, domains and logs. Type 'yes' to continue: ")
+
 		reader := bufio.NewReader(os.Stdin)
+
 		line, _ := reader.ReadString('\n')
 		if strings.TrimSpace(line) != "yes" {
 			fmt.Println("aborted.")
@@ -149,6 +164,7 @@ func (r *RestoreCmd) Run() error {
 	if err != nil {
 		return err
 	}
+
 	db, err := openDB(cfg.DataDir)
 	if err != nil {
 		return fmt.Errorf("open database: %w", err)
@@ -170,17 +186,20 @@ func (r *RestoreCmd) Run() error {
 	if ips, err := db.DistinctAllowedIPs(); err == nil {
 		st.SeedAllowed(ips)
 	}
+
 	resolve.FlushCache()
 
 	if r.WithConfig && bundle.ConfigYAML != "" {
 		if err := fileutil.AtomicWrite(r.Config, []byte(bundle.ConfigYAML)); err != nil {
 			return fmt.Errorf("replace config: %w", err)
 		}
+
 		fmt.Println("config.yaml replaced with the backup copy")
 	}
 
 	fmt.Printf("restore complete: %d users, %d IPs, %d restricted / %d direct domains\n",
 		result.Users, result.IPs, result.Domains, result.Direct)
+
 	return nil
 }
 
