@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
@@ -21,6 +22,8 @@ import (
 	"kairo/internal/resolve"
 	"kairo/internal/sni"
 )
+
+type authUserKey struct{}
 
 // handleAPI routes authenticated /api/* requests. Supports both the legacy
 // single API key and per-user API keys from the database.
@@ -46,6 +49,9 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, apiError("invalid or missing authentication"))
 		return
 	}
+
+	r = r.WithContext(context.WithValue(r.Context(), authUserKey{}, user))
+
 	// Per-user rate limiting; 0 means unlimited
 	if !s.allowAPI(user) {
 		if s.Metrics != nil {
@@ -154,6 +160,9 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request) {
 
 // authenticateRequest checks for session cookie first, then falls back to API key.
 func (s *Server) authenticateRequest(r *http.Request) *database.User {
+	if u, ok := r.Context().Value(authUserKey{}).(*database.User); ok && u != nil {
+		return u
+	}
 	// Try session cookie first (requires DB)
 	if s.db != nil {
 		if cookie, err := r.Cookie("kairo_session"); err == nil {

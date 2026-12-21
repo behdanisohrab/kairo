@@ -9,6 +9,11 @@ import (
 	"kairo/internal/database"
 )
 
+// dummyPasswordHash is a valid bcrypt (cost 10) hash compared against when a
+// login username does not exist, equalizing response timing to prevent
+// username enumeration.
+const dummyPasswordHash = "$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy"
+
 func (s *Server) SetDB(db *database.DB) {
 	s.db = db
 	_ = s.ReloadDNSForwardRules()
@@ -62,7 +67,14 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, apiError("internal error"))
 		return
 	}
-	if user == nil || !database.CheckPassword(user.PasswordHash, req.Password) {
+	if user == nil {
+		// Run bcrypt against a dummy hash so unknown usernames take the same
+		// time as wrong passwords.
+		_ = database.CheckPassword(dummyPasswordHash, req.Password)
+		writeJSON(w, http.StatusUnauthorized, apiError("invalid credentials"))
+		return
+	}
+	if !database.CheckPassword(user.PasswordHash, req.Password) {
 		writeJSON(w, http.StatusUnauthorized, apiError("invalid credentials"))
 		return
 	}
