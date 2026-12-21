@@ -1191,9 +1191,16 @@ func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	userIPs, _ := s.db.GetUserIPStrings(id)
 	if err := s.db.DeleteUserAtomic(id); err != nil {
 		writeJSON(w, http.StatusInternalServerError, apiError(err.Error()))
 		return
+	}
+
+	for _, ip := range userIPs {
+		if ok, _ := s.db.IsIPAllowlistedAny(ip); !ok {
+			s.st.RemoveAllowedString(ip)
+		}
 	}
 
 	writeJSON(w, http.StatusOK, apiMessage("user deleted"))
