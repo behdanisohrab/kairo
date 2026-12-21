@@ -3,16 +3,15 @@ package server
 import (
 	"encoding/binary"
 	"io"
+	"kairo/internal/config"
+	"kairo/internal/netutil"
+	"kairo/internal/resolve"
 	"log/slog"
 	"net"
 	"strconv"
 	"time"
 
 	"github.com/miekg/dns"
-
-	"kairo/internal/config"
-	"kairo/internal/netutil"
-	"kairo/internal/resolve"
 )
 
 // dnsServer adapts miekg/dns.Server to carry the owning Server.
@@ -33,11 +32,14 @@ func (d *dnsServer) ListenAndServe(addr string) error {
 func (s *Server) serveDNS(w dns.ResponseWriter, req *dns.Msg) {
 	if !s.dnsLimiter.Allow() {
 		s.Metrics.DNSRateLimited.Inc()
+
 		m := new(dns.Msg)
 		m.SetRcode(req, dns.RcodeRefused)
 		_ = w.WriteMsg(m)
+
 		return
 	}
+
 	resp := s.processQuery(req, netutil.RemoteIPAddr(w.RemoteAddr()))
 	_ = w.WriteMsg(resp)
 }
@@ -49,39 +51,48 @@ func isAllowedForIP(s *Server, ip net.IP) bool {
 	if ip == nil {
 		return false
 	}
+
 	if ip.IsLoopback() {
 		return true
 	}
+
 	if s.cfg.VPSIP != "" && ip.String() == s.cfg.VPSIP {
 		return true
 	}
+
 	if s.cfg.VPSIPv6 != "" && ip.String() == s.cfg.VPSIPv6 {
 		return true
 	}
+
 	return s.st.IsAllowedIP(ip)
 }
 
 func makeReplyWithEdns(req *dns.Msg) *dns.Msg {
 	m := new(dns.Msg)
 	m.SetReply(req)
+
 	if opt := req.IsEdns0(); opt != nil {
 		m.SetEdns0(opt.UDPSize(), false)
 	} else {
 		m.SetEdns0(1232, false)
 	}
+
 	return m
 }
 
 func (s *Server) processQuery(req *dns.Msg, clientIP net.IP) *dns.Msg {
 	if req == nil || len(req.Question) == 0 {
 		s.recordDNS("", "error")
+
 		m := new(dns.Msg)
 		m.SetRcode(req, dns.RcodeServerFailure)
+
 		return m
 	}
 
 	q := req.Question[0]
 	name := config.NormalizeDomain(q.Name)
+
 	qtype := dns.TypeToString[q.Qtype]
 	if qtype == "" {
 		qtype = "TYPE" + strconv.Itoa(int(q.Qtype))
@@ -97,6 +108,7 @@ func (s *Server) processQuery(req *dns.Msg, clientIP net.IP) *dns.Msg {
 		switch q.Qtype {
 		case dns.TypeA:
 			s.recordDNS(qtype, "split")
+
 			m := makeReplyWithEdns(req)
 			if ip := net.ParseIP(s.cfg.VPSIP); ip != nil {
 				m.Answer = append(m.Answer, &dns.A{
@@ -109,10 +121,13 @@ func (s *Server) processQuery(req *dns.Msg, clientIP net.IP) *dns.Msg {
 					A: ip,
 				})
 			}
+
 			return m
 		case dns.TypeAAAA:
 			s.recordDNS(qtype, "split")
+
 			m := makeReplyWithEdns(req)
+
 			if s.cfg.VPSIPv6 != "" {
 				if ip6 := net.ParseIP(s.cfg.VPSIPv6); ip6 != nil && ip6.To4() == nil {
 					m.Answer = append(m.Answer, &dns.AAAA{
@@ -124,16 +139,21 @@ func (s *Server) processQuery(req *dns.Msg, clientIP net.IP) *dns.Msg {
 						},
 						AAAA: ip6,
 					})
+
 					return m
 				}
 			}
+
 			m.Ns = append(m.Ns, noDataSOA(q.Name))
+
 			return m
 		case dns.TypeHTTPS:
 			// Silence HTTPS records (RFC 9460) so clients do not bypass split DNS via ipv4hint/ipv6hint
 			s.recordDNS(qtype, "split")
+
 			m := makeReplyWithEdns(req)
 			m.Ns = append(m.Ns, noDataSOA(q.Name))
+
 			return m
 		}
 	}
@@ -144,11 +164,15 @@ func (s *Server) processQuery(req *dns.Msg, clientIP net.IP) *dns.Msg {
 		if err != nil {
 			slog.Debug("custom dns forward failed", "domain", name, "error", err)
 			s.recordDNS(qtype, "error")
+
 			m := new(dns.Msg)
 			m.SetRcode(req, dns.RcodeServerFailure)
+
 			return m
 		}
+
 		s.recordDNS(qtype, "forward")
+
 		return resp
 	}
 
@@ -156,15 +180,20 @@ func (s *Server) processQuery(req *dns.Msg, clientIP net.IP) *dns.Msg {
 	if err != nil {
 		slog.Debug("dns exchange failed", "domain", name, "error", err)
 		s.recordDNS(qtype, "error")
+
 		m := new(dns.Msg)
 		m.SetRcode(req, dns.RcodeServerFailure)
+
 		return m
 	}
+
 	outcome := "proxy"
 	if direct {
 		outcome = "direct"
 	}
+
 	s.recordDNS(qtype, outcome)
+
 	return resp
 }
 
@@ -208,10 +237,12 @@ func (s *Server) handleDoTConn(conn net.Conn) {
 		if _, err := io.ReadFull(conn, lenBuf); err != nil {
 			return
 		}
+
 		length := binary.BigEndian.Uint16(lenBuf)
 		if length == 0 {
 			return
 		}
+
 		raw := make([]byte, length)
 		if _, err := io.ReadFull(conn, raw); err != nil {
 			return
@@ -221,6 +252,7 @@ func (s *Server) handleDoTConn(conn net.Conn) {
 			if s.Metrics != nil {
 				s.Metrics.DNSRateLimited.Inc()
 			}
+
 			return
 		}
 
@@ -230,16 +262,19 @@ func (s *Server) handleDoTConn(conn net.Conn) {
 		}
 
 		resp := s.processQuery(&req, remoteIP)
+
 		out, err := resp.Pack()
 		if err != nil {
 			return
 		}
 
 		binary.BigEndian.PutUint16(lenBuf, uint16(len(out)))
+
 		_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 		if _, err := conn.Write(lenBuf); err != nil {
 			return
 		}
+
 		if _, err := conn.Write(out); err != nil {
 			return
 		}

@@ -1,22 +1,23 @@
 package state
 
 import (
+	"kairo/internal/config"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"kairo/internal/config"
 )
 
 func newTestState(t *testing.T) *State {
 	t.Helper()
 	dir := t.TempDir()
+
 	s, err := NewState(&config.Config{DataDir: dir})
 	if err != nil {
 		t.Fatalf("NewState: %v", err)
 	}
+
 	return s
 }
 
@@ -28,11 +29,13 @@ func TestIsRestricted(t *testing.T) {
 
 	match := []string{"youtube.com", "www.youtube.com", "a.b.youtube.com"}
 	noMatch := []string{"google.com", "notyoutube.com", "youtube.com.evil.net", "evil-youtube.com", ""}
+
 	for _, d := range match {
 		if !s.IsRestricted(d) {
 			t.Errorf("IsRestricted(%q) = false, want true", d)
 		}
 	}
+
 	for _, d := range noMatch {
 		if s.IsRestricted(d) {
 			t.Errorf("IsRestricted(%q) = true, want false", d)
@@ -43,18 +46,23 @@ func TestIsRestricted(t *testing.T) {
 func TestIsAllowedIP(t *testing.T) {
 	s := newTestState(t)
 	s.AddAllowed(net.ParseIP("198.51.100.7"))
+
 	if !s.IsAllowedIP(net.ParseIP("127.0.0.1")) {
 		t.Error("loopback must always be allowed")
 	}
+
 	if !s.IsAllowedIP(net.ParseIP("::1")) {
 		t.Error("loopback must always be allowed")
 	}
+
 	if !s.IsAllowedIP(net.ParseIP("198.51.100.7")) {
 		t.Error("allowlisted IP must be allowed")
 	}
+
 	if s.IsAllowedIP(net.ParseIP("198.51.100.8")) {
 		t.Error("non-allowlisted IP must be denied")
 	}
+
 	if s.IsAllowedIP(nil) {
 		t.Error("nil IP must be denied")
 	}
@@ -62,10 +70,12 @@ func TestIsAllowedIP(t *testing.T) {
 
 func TestDomainsPersistence(t *testing.T) {
 	dir := t.TempDir()
+
 	s, err := NewState(&config.Config{DataDir: dir})
 	if err != nil {
 		t.Fatalf("NewState: %v", err)
 	}
+
 	if _, err := s.AddRestricted("youtube.com"); err != nil {
 		t.Fatalf("AddRestricted: %v", err)
 	}
@@ -74,6 +84,7 @@ func TestDomainsPersistence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read domains.txt: %v", err)
 	}
+
 	if strings.TrimSpace(string(raw)) != "youtube.com" {
 		t.Errorf("domains.txt = %q, want youtube.com", string(raw))
 	}
@@ -82,6 +93,7 @@ func TestDomainsPersistence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reload NewState: %v", err)
 	}
+
 	if got := s2.RestrictedList(); len(got) != 1 || got[0] != "youtube.com" {
 		t.Errorf("reloaded domains = %v, want [youtube.com]", got)
 	}
@@ -95,13 +107,16 @@ func TestAllowlistFileIsRetired(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "allowed.txt"), []byte("198.51.100.7\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+
 	s, err := NewState(&config.Config{DataDir: dir})
 	if err != nil {
 		t.Fatalf("NewState: %v", err)
 	}
+
 	if s.AllowedCount() != 0 {
 		t.Errorf("legacy allowed.txt leaked into the cache: %v", s.AllowedList())
 	}
+
 	if _, err := os.Stat(filepath.Join(dir, "allowed.txt")); err != nil {
 		t.Errorf("stat allowed.txt: %v", err)
 	}
@@ -110,14 +125,17 @@ func TestAllowlistFileIsRetired(t *testing.T) {
 func TestSeedAllowed(t *testing.T) {
 	s := newTestState(t)
 	s.SeedAllowed([]string{"198.51.100.7", "2001:db8::1", "not-an-ip"})
+
 	if got := s.AllowedList(); len(got) != 2 || got[0] != "198.51.100.7" || got[1] != "2001:db8::1" {
 		t.Errorf("SeedAllowed cache = %v, want [198.51.100.7 2001:db8::1]", got)
 	}
+
 	if !s.IsAllowedIP(net.ParseIP("2001:db8::1")) {
 		t.Error("seeded IPv6 address must be allowed")
 	}
 	// Re-seeding replaces rather than appends.
 	s.SeedAllowed(nil)
+
 	if s.AllowedCount() != 0 {
 		t.Errorf("cache = %v, want empty after re-seed", s.AllowedList())
 	}
@@ -128,10 +146,12 @@ func TestListFilesIgnoreComments(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, DomainsFilename), []byte("# comment\n\nyoutube.com\n  \n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+
 	s, err := NewState(&config.Config{DataDir: dir})
 	if err != nil {
 		t.Fatalf("NewState: %v", err)
 	}
+
 	if got := s.RestrictedList(); len(got) != 1 || got[0] != "youtube.com" {
 		t.Errorf("RestrictedList = %v, want [youtube.com]", got)
 	}
@@ -144,43 +164,52 @@ func TestDirectDomains(t *testing.T) {
 	if err != nil || !added {
 		t.Fatalf("AddDirect: added=%v err=%v", added, err)
 	}
+
 	addedAgain, err := s.AddDirect("youtube.com")
 	if err != nil {
 		t.Fatalf("duplicate AddDirect: %v", err)
 	}
+
 	if addedAgain {
 		t.Error("duplicate AddDirect must return added=false")
 	}
 
 	match := []string{"youtube.com", "www.youtube.com", "a.b.youtube.com"}
 	noMatch := []string{"google.com", "notyoutube.com", ""}
+
 	for _, d := range match {
 		if !s.IsDirect(d) {
 			t.Errorf("IsDirect(%q) = false, want true (parent walk)", d)
 		}
 	}
+
 	for _, d := range noMatch {
 		if s.IsDirect(d) {
 			t.Errorf("IsDirect(%q) = true, want false", d)
 		}
 	}
+
 	if got := s.DirectList(); len(got) != 1 || got[0] != "youtube.com" {
 		t.Errorf("DirectList = %v, want [youtube.com] (normalized)", got)
 	}
 
 	// Persisted to direct.txt and reloaded on next start.
 	dir := t.TempDir()
+
 	s2, err := NewState(&config.Config{DataDir: dir})
 	if err != nil {
 		t.Fatalf("NewState: %v", err)
 	}
+
 	if _, err := s2.AddDirect("example.org"); err != nil {
 		t.Fatalf("AddDirect: %v", err)
 	}
+
 	s3, err := NewState(&config.Config{DataDir: dir})
 	if err != nil {
 		t.Fatalf("reload NewState: %v", err)
 	}
+
 	if !s3.IsDirect("www.example.org") {
 		t.Errorf("direct list did not survive reload: %v", s3.DirectList())
 	}
@@ -189,6 +218,7 @@ func TestDirectDomains(t *testing.T) {
 	if err != nil || !removed {
 		t.Fatalf("RemoveDirect: removed=%v err=%v", removed, err)
 	}
+
 	if s.IsDirect("www.youtube.com") {
 		t.Error("IsDirect still true after removal")
 	}
@@ -196,10 +226,12 @@ func TestDirectDomains(t *testing.T) {
 
 func TestGenerateIPs(t *testing.T) {
 	dir := t.TempDir()
+
 	s, err := NewState(&config.Config{DataDir: dir})
 	if err != nil {
 		t.Fatalf("NewState: %v", err)
 	}
+
 	s.Resolver = func(domain string) []net.IP {
 		switch domain {
 		case "router.home":
@@ -218,20 +250,25 @@ func TestGenerateIPs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GenerateIPs: %v", err)
 	}
+
 	if added != 2 {
 		t.Errorf("added = %d, want 2 (deduplicated)", added)
 	}
+
 	if failed != 1 {
 		t.Errorf("failed = %d, want 1", failed)
 	}
+
 	list := s.AllowedList()
 	if len(list) != 2 || list[0] != "198.51.100.10" || list[1] != "198.51.100.11" {
 		t.Errorf("allowlist = %v, want [198.51.100.10 198.51.100.11]", list)
 	}
+
 	added, _, err = s.GenerateIPs()
 	if err != nil {
 		t.Fatalf("GenerateIPs: %v", err)
 	}
+
 	if added != 0 {
 		t.Errorf("second run added = %d, want 0", added)
 	}
@@ -239,10 +276,12 @@ func TestGenerateIPs(t *testing.T) {
 
 func TestGenerateIPsMissingFileIsNoOp(t *testing.T) {
 	s := newTestState(t)
+
 	added, failed, err := s.GenerateIPs()
 	if err != nil {
 		t.Fatalf("GenerateIPs: %v", err)
 	}
+
 	if added != 0 || failed != 0 {
 		t.Errorf("added = %d, failed = %d, want 0 0", added, failed)
 	}
@@ -250,13 +289,16 @@ func TestGenerateIPsMissingFileIsNoOp(t *testing.T) {
 
 func TestGenerateIPsPersistsViaHook(t *testing.T) {
 	s := newTestState(t)
+
 	s.Resolver = func(string) []net.IP {
 		return []net.IP{net.ParseIP("198.51.100.20")}
 	}
 	if err := os.WriteFile(s.IPSourcePath(), []byte("router.home\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+
 	var persisted []string
+
 	s.PersistIP = func(ip net.IP) error {
 		persisted = append(persisted, ip.String())
 		return nil
@@ -266,19 +308,23 @@ func TestGenerateIPsPersistsViaHook(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GenerateIPs: %v", err)
 	}
+
 	if added != 1 {
 		t.Errorf("added = %d, want 1", added)
 	}
+
 	if len(persisted) != 1 || persisted[0] != "198.51.100.20" {
 		t.Errorf("PersistIP calls = %v, want [198.51.100.20]", persisted)
 	}
 
 	// Idempotent: a second run neither adds nor persists again.
 	persisted = nil
+
 	added, _, err = s.GenerateIPs()
 	if err != nil {
 		t.Fatalf("second GenerateIPs: %v", err)
 	}
+
 	if added != 0 || len(persisted) != 0 {
 		t.Errorf("second run: added = %d, persisted = %v, want 0 and none", added, persisted)
 	}
@@ -297,11 +343,13 @@ func TestResolveTunnelAddr(t *testing.T) {
 				net.ParseIP("140.82.121.3"),
 			}
 		}
+
 		if domain == "ipv6only.com" {
 			return []net.IP{
 				net.ParseIP("2606:4700:4700::1111"),
 			}
 		}
+
 		return nil
 	}
 
@@ -321,6 +369,7 @@ func TestResolveTunnelAddr(t *testing.T) {
 	if got := s.ResolveTunnelAddr("nonexistent.local"); got != "" {
 		t.Errorf("ResolveTunnelAddr(nonexistent.local) = %q, want empty string", got)
 	}
+
 	if got := s.ResolveTunnelAddrPort("169.254.169.254", "80"); got != "" {
 		t.Errorf("ResolveTunnelAddrPort(metadata) = %q, want empty string", got)
 	}
@@ -334,9 +383,11 @@ func TestBatchDomainMethods(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AddRestrictedBatch: %v", err)
 	}
+
 	if added != 3 {
 		t.Errorf("added = %d, want 3", added)
 	}
+
 	if s.RestrictedCount() != 3 {
 		t.Errorf("RestrictedCount = %d, want 3", s.RestrictedCount())
 	}
@@ -346,9 +397,11 @@ func TestBatchDomainMethods(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RemoveRestrictedBatch: %v", err)
 	}
+
 	if removed != 1 {
 		t.Errorf("removed = %d, want 1", removed)
 	}
+
 	if s.RestrictedCount() != 2 {
 		t.Errorf("RestrictedCount = %d, want 2", s.RestrictedCount())
 	}
@@ -358,9 +411,11 @@ func TestBatchDomainMethods(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AddDirectBatch: %v", err)
 	}
+
 	if addedDir != 2 {
 		t.Errorf("addedDir = %d, want 2", addedDir)
 	}
+
 	if s.DirectCount() != 2 {
 		t.Errorf("DirectCount = %d, want 2", s.DirectCount())
 	}
@@ -370,9 +425,11 @@ func TestBatchDomainMethods(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RemoveDirectBatch: %v", err)
 	}
+
 	if removedDir != 1 {
 		t.Errorf("removedDir = %d, want 1", removedDir)
 	}
+
 	if s.DirectCount() != 1 {
 		t.Errorf("DirectCount = %d, want 1", s.DirectCount())
 	}

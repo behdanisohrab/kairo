@@ -13,6 +13,7 @@ func generateSessionID() (string, error) {
 	if _, err := rand.Read(b); err != nil {
 		return "", err
 	}
+
 	return hex.EncodeToString(b), nil
 }
 
@@ -47,6 +48,7 @@ func (db *DB) CreateSession(userID int, ip, userAgent string, ttl time.Duration)
 
 func (db *DB) GetSession(id string) (*Session, error) {
 	s := &Session{}
+
 	err := db.conn.QueryRow(
 		`SELECT id, user_id, ip, user_agent, created_at, expires_at
 		 FROM sessions WHERE id = ? AND expires_at > ?`, id, time.Now().UTC().Format(dbTimeFormat),
@@ -54,9 +56,11 @@ func (db *DB) GetSession(id string) (*Session, error) {
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
+
 	if err != nil {
 		return nil, fmt.Errorf("get session: %w", err)
 	}
+
 	return s, nil
 }
 

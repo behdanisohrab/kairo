@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"html/template"
 	"io"
+	"kairo/internal/config"
+	"kairo/internal/netutil"
 	"log/slog"
 	"net"
 	"net/http"
@@ -18,9 +20,6 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
-
-	"kairo/internal/config"
-	"kairo/internal/netutil"
 )
 
 //go:embed status.tmpl
@@ -44,6 +43,7 @@ func (s *Server) BuildHandler() http.Handler {
 	h := s.httpRouter(mux)
 	h = s.securityHeaders(h)
 	h = s.corsMiddleware(h)
+
 	return s.logRequests(h)
 }
 
@@ -53,6 +53,7 @@ func (s *Server) httpRouter(next http.Handler) http.Handler {
 		if h, _, err := net.SplitHostPort(host); err == nil {
 			host = h
 		}
+
 		host = strings.ToLower(strings.TrimSpace(host))
 
 		// If the request is for our own host, loopback, or VPS IP: pass to normal handler (UI, API, DoH)
@@ -78,13 +79,16 @@ func (s *Server) httpRouter(next http.Handler) http.Handler {
 			if backendAddr == "" {
 				slog.Warn("http proxy blocked: no safe upstream IP", "host", normHost)
 				http.Error(w, "Bad Gateway", http.StatusBadGateway)
+
 				return
 			}
+
 			targetURL, err := url.Parse("http://" + r.Host)
 			if err != nil {
 				http.Error(w, "Bad Request", http.StatusBadRequest)
 				return
 			}
+
 			proxy := httputil.NewSingleHostReverseProxy(targetURL)
 			proxy.Transport = s.proxyTransport
 			proxy.ErrorHandler = func(rw http.ResponseWriter, req *http.Request, err error) {
@@ -93,6 +97,7 @@ func (s *Server) httpRouter(next http.Handler) http.Handler {
 			}
 			reqWithBackend := r.WithContext(context.WithValue(r.Context(), proxyBackendKey{}, backendAddr))
 			proxy.ServeHTTP(w, reqWithBackend)
+
 			return
 		}
 
@@ -113,6 +118,7 @@ func (s *Server) securityHeaders(next http.Handler) http.Handler {
 		} else {
 			w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'")
 		}
+
 		next.ServeHTTP(w, r)
 	})
 }
@@ -123,16 +129,15 @@ func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
+
 		origin := r.Header.Get("Origin")
 		if origin == "" {
 			next.ServeHTTP(w, r)
 			return
 		}
 		// Allow same-host and configured admin_url/doh_url origins
-		allowed := false
-		if s.cfg.AdminURL != "" && isOriginAllowed(origin, s.cfg.AdminURL) {
-			allowed = true
-		}
+		allowed := s.cfg.AdminURL != "" && isOriginAllowed(origin, s.cfg.AdminURL)
+
 		if s.cfg.DoHURL != "" && isOriginAllowed(origin, s.cfg.DoHURL) {
 			allowed = true
 		}
@@ -140,6 +145,7 @@ func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 		if s.cfg.Host != "" && isOriginAllowed(origin, s.cfg.Host) {
 			allowed = true
 		}
+
 		if allowed {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Access-Control-Allow-Credentials", "true")
@@ -147,14 +153,17 @@ func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key")
 			w.Header().Set("Vary", "Origin")
 		}
+
 		if r.Method == http.MethodOptions {
 			if allowed {
 				w.WriteHeader(http.StatusNoContent)
 			} else {
 				w.WriteHeader(http.StatusForbidden)
 			}
+
 			return
 		}
+
 		next.ServeHTTP(w, r)
 	})
 }
@@ -163,21 +172,26 @@ func isOriginAllowed(origin, targetURL string) bool {
 	if origin == targetURL {
 		return true
 	}
+
 	cleanHost := func(u string) string {
 		h := u
 		if idx := strings.Index(h, "://"); idx >= 0 {
 			h = h[idx+3:]
 		}
+
 		if idx := strings.IndexByte(h, '/'); idx >= 0 {
 			h = h[:idx]
 		}
+
 		if host, _, err := net.SplitHostPort(h); err == nil {
 			h = host
 		}
+
 		return strings.ToLower(h)
 	}
 	oHost := cleanHost(origin)
 	tHost := cleanHost(targetURL)
+
 	return oHost != "" && (oHost == tHost || oHost == strings.TrimPrefix(tHost, "www."))
 }
 
@@ -187,17 +201,20 @@ func (s *Server) webFS() (http.Handler, error) {
 	if err != nil {
 		return nil, err
 	}
+
 	if !info.IsDir() {
 		return nil, err
 	}
 
 	fileServer := http.FileServer(http.Dir(s.cfg.WebDir))
+
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Try to serve the file; if not found, serve index.html (SPA fallback)
 		path := s.cfg.WebDir + r.URL.Path
 		if _, err := os.Stat(path); os.IsNotExist(err) {
 			r.URL.Path = "/"
 		}
+
 		fileServer.ServeHTTP(w, r)
 	}), nil
 }
@@ -218,15 +235,18 @@ func (s *Server) logRequests(next http.Handler) http.Handler {
 		start := time.Now()
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(rec, r)
+
 		elapsed := time.Since(start).Round(time.Millisecond)
 
 		path := r.URL.Path
 		if path == "/dns-query" {
 			return // too noisy
 		}
+
 		if s.Metrics != nil {
 			s.Metrics.HTTPRequests.WithLabelValues(path, strconv.Itoa(rec.status)).Inc()
 		}
+
 		slog.Info("http request", "method", r.Method, "path", path, "status", rec.status, "duration", elapsed.String(), "remote", r.RemoteAddr)
 	})
 }
@@ -241,12 +261,17 @@ func (s *Server) handleDoH(w http.ResponseWriter, r *http.Request) {
 		if s.Metrics != nil {
 			s.Metrics.DNSRateLimited.Inc()
 		}
+
 		http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
+
 		return
 	}
 
-	var body []byte
-	var err error
+	var (
+		body []byte
+		err  error
+	)
+
 	switch r.Method {
 	case http.MethodGet:
 		q := r.URL.Query().Get("dns")
@@ -254,6 +279,7 @@ func (s *Server) handleDoH(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "missing 'dns' query parameter", http.StatusBadRequest)
 			return
 		}
+
 		body, err = base64.RawURLEncoding.DecodeString(q)
 	case http.MethodPost:
 		body, err = io.ReadAll(io.LimitReader(r.Body, 65536))
@@ -261,6 +287,7 @@ func (s *Server) handleDoH(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+
 	if err != nil {
 		http.Error(w, "invalid request body", http.StatusBadRequest)
 		return
@@ -273,6 +300,7 @@ func (s *Server) handleDoH(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp := s.processQuery(&req, s.clientIP(r))
+
 	out, err := resp.Pack()
 	if err != nil {
 		http.Error(w, "failed to pack response", http.StatusInternalServerError)
@@ -292,6 +320,7 @@ func (s *Server) clientIP(r *http.Request) net.IP {
 	if ip == nil {
 		return nil
 	}
+
 	if ip.IsLoopback() || ip.IsPrivate() {
 		headers := []string{"X-Forwarded-IP", "X-Forward-IP", "X-Real-IP", "X-Forwarded-For", "X-Client-IP"}
 		for _, h := range headers {
@@ -303,6 +332,7 @@ func (s *Server) clientIP(r *http.Request) net.IP {
 			}
 		}
 	}
+
 	return ip
 }
 
@@ -315,6 +345,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Query().Get("detailed") == "1" || r.URL.Query().Get("format") == "json" || strings.Contains(r.Header.Get("Accept"), "application/json") {
 		dbOk := true
 		dbErr := ""
+
 		if s.db != nil {
 			var dummy int
 			if err := s.db.CountConnectionLogs(&dummy); err != nil {
@@ -322,11 +353,13 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 				dbErr = err.Error()
 			}
 		}
+
 		host := ""
 		vpsIP := ""
 		vpsIPv6 := ""
 		adminURL := ""
 		dohURL := ""
+
 		if s.cfg != nil {
 			host = s.cfg.Host
 			vpsIP = s.cfg.VPSIP
@@ -334,14 +367,17 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 			adminURL = s.cfg.EffectiveAdminURL()
 			dohURL = s.cfg.EffectiveDoHURL()
 		}
+
 		allowlisted := 0
 		restricted := 0
 		direct := 0
+
 		if s.st != nil {
 			allowlisted = s.st.AllowedCount()
 			restricted = s.st.RestrictedCount()
 			direct = s.st.DirectCount()
 		}
+
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{
 			"ok":             dbOk,
@@ -361,8 +397,10 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 				"direct":      direct,
 			},
 		})
+
 		return
 	}
+
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	_, _ = w.Write([]byte("ok\n"))
 }
@@ -420,6 +458,7 @@ func portOf(addr string) string {
 	if i := strings.LastIndexByte(addr, ':'); i >= 0 {
 		return addr[i+1:]
 	}
+
 	return addr
 }
 

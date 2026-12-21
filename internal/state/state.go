@@ -7,6 +7,10 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"kairo/internal/config"
+	"kairo/internal/fileutil"
+	"kairo/internal/netutil"
+	"kairo/internal/resolve"
 	"log/slog"
 	"net"
 	"os"
@@ -15,11 +19,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"kairo/internal/config"
-	"kairo/internal/fileutil"
-	"kairo/internal/netutil"
-	"kairo/internal/resolve"
 )
 
 const (
@@ -72,6 +71,7 @@ func NewState(cfg *config.Config) (*State, error) {
 	if dataDir == "" {
 		dataDir = "."
 	}
+
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
 		return nil, fmt.Errorf("create data dir: %w", err)
 	}
@@ -80,6 +80,7 @@ func NewState(cfg *config.Config) (*State, error) {
 	if ipSource == "" {
 		ipSource = "domain.txt"
 	}
+
 	if !filepath.IsAbs(ipSource) {
 		ipSource = filepath.Join(dataDir, ipSource)
 	}
@@ -88,6 +89,7 @@ func NewState(cfg *config.Config) (*State, error) {
 	if cfg.VPSIP != "" {
 		vpsIP = net.ParseIP(cfg.VPSIP)
 	}
+
 	var vpsIPv6 net.IP
 	if cfg.VPSIPv6 != "" {
 		vpsIPv6 = net.ParseIP(cfg.VPSIPv6)
@@ -112,6 +114,7 @@ func NewState(cfg *config.Config) (*State, error) {
 	if err := s.load(); err != nil {
 		return nil, err
 	}
+
 	return s, nil
 }
 
@@ -123,6 +126,7 @@ func (s *State) load() error {
 	if err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("load %s: %w", s.domainsPath, err)
 	}
+
 	directLines, err := readStateFile(s.directPath)
 	if err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("load %s: %w", s.directPath, err)
@@ -131,16 +135,19 @@ func (s *State) load() error {
 	s.mu.Lock()
 	s.allowed = make(map[string]struct{})
 	s.domains = normalizeDomainSet(domainLines)
+
 	s.direct = normalizeDomainSet(directLines)
 	if info, err := os.Stat(s.domainsPath); err == nil {
 		s.domainsM = info.ModTime()
 	}
+
 	if info, err := os.Stat(s.directPath); err == nil {
 		s.directM = info.ModTime()
 	}
 	s.mu.Unlock()
 
 	slog.Info("state loaded", "restricted", len(s.domains), "direct", len(s.direct), "allowlisted", len(s.allowed))
+
 	return nil
 }
 
@@ -150,6 +157,7 @@ func (s *State) load() error {
 func (s *State) Watch(ctx context.Context) {
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -167,14 +175,18 @@ func (s *State) reloadListed(path string, mtime *time.Time, name string, norm fu
 	if err != nil || info.ModTime().Equal(*mtime) {
 		return
 	}
+
 	lines, err := readStateFile(path)
 	if err != nil {
 		slog.Error("reload failed", "list", name, "error", err)
 		return
 	}
+
 	set := norm(lines)
+
 	s.mu.Lock()
 	swap(set)
+
 	*mtime = info.ModTime()
 	count := len(lines)
 	s.mu.Unlock()
@@ -187,6 +199,7 @@ func (s *State) reloadListed(path string, mtime *time.Time, name string, norm fu
 func (s *State) SeedAllowed(ips []string) {
 	set := make(map[string]struct{})
 	cidrs := make(map[string]*net.IPNet)
+
 	for _, v := range ips {
 		v = strings.TrimSpace(v)
 		if _, ipnet, err := net.ParseCIDR(v); err == nil {
@@ -195,6 +208,7 @@ func (s *State) SeedAllowed(ips []string) {
 			set[ip.String()] = struct{}{}
 		}
 	}
+
 	s.mu.Lock()
 	s.allowed = set
 	s.allowedCIDRs = cidrs
@@ -212,22 +226,28 @@ func (s *State) IsAllowedIP(ip net.IP) bool {
 	if ip.IsLoopback() {
 		return true
 	}
+
 	if s.vpsIP != nil && ip.Equal(s.vpsIP) {
 		return true
 	}
+
 	if s.vpsIPv6 != nil && ip.Equal(s.vpsIPv6) {
 		return true
 	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+
 	if _, ok := s.allowed[ip.String()]; ok {
 		return true
 	}
+
 	for _, ipnet := range s.allowedCIDRs {
 		if ipnet.Contains(ip) {
 			return true
 		}
 	}
+
 	return false
 }
 
@@ -237,13 +257,17 @@ func (s *State) AddAllowed(ip net.IP) bool {
 	if ip == nil {
 		return false
 	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
 	key := ip.String()
 	if _, ok := s.allowed[key]; ok {
 		return false
 	}
+
 	s.allowed[key] = struct{}{}
+
 	return true
 }
 
@@ -253,22 +277,29 @@ func (s *State) AddAllowedString(entry string) bool {
 	if entry == "" {
 		return false
 	}
+
 	if _, ipnet, err := net.ParseCIDR(entry); err == nil {
 		s.mu.Lock()
 		defer s.mu.Unlock()
+
 		if s.allowedCIDRs == nil {
 			s.allowedCIDRs = make(map[string]*net.IPNet)
 		}
+
 		key := ipnet.String()
 		if _, ok := s.allowedCIDRs[key]; ok {
 			return false
 		}
+
 		s.allowedCIDRs[key] = ipnet
+
 		return true
 	}
+
 	if ip := net.ParseIP(entry); ip != nil {
 		return s.AddAllowed(ip)
 	}
+
 	return false
 }
 
@@ -277,13 +308,17 @@ func (s *State) RemoveAllowed(ip net.IP) bool {
 	if ip == nil {
 		return false
 	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
 	key := ip.String()
 	if _, ok := s.allowed[key]; !ok {
 		return false
 	}
+
 	delete(s.allowed, key)
+
 	return true
 }
 
@@ -293,39 +328,50 @@ func (s *State) RemoveAllowedString(entry string) bool {
 	if entry == "" {
 		return false
 	}
+
 	if _, ipnet, err := net.ParseCIDR(entry); err == nil {
 		s.mu.Lock()
 		defer s.mu.Unlock()
+
 		key := ipnet.String()
 		if _, ok := s.allowedCIDRs[key]; !ok {
 			return false
 		}
+
 		delete(s.allowedCIDRs, key)
+
 		return true
 	}
+
 	if ip := net.ParseIP(entry); ip != nil {
 		return s.RemoveAllowed(ip)
 	}
+
 	return false
 }
 
 func (s *State) AllowedList() []string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+
 	keys := make([]string, 0, len(s.allowed)+len(s.allowedCIDRs))
 	for k := range s.allowed {
 		keys = append(keys, k)
 	}
+
 	for k := range s.allowedCIDRs {
 		keys = append(keys, k)
 	}
+
 	sort.Strings(keys)
+
 	return keys
 }
 
 func (s *State) AllowedCount() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+
 	return len(s.allowed) + len(s.allowedCIDRs)
 }
 
@@ -336,10 +382,12 @@ func matchesWithParents(set map[string]struct{}, name string) bool {
 		if _, ok := set[name]; ok {
 			return true
 		}
+
 		idx := strings.IndexByte(name, '.')
 		if idx < 0 {
 			return false
 		}
+
 		name = name[idx+1:]
 	}
 }
@@ -351,8 +399,10 @@ func (s *State) IsRestricted(name string) bool {
 	if name == "" {
 		return false
 	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+
 	return matchesWithParents(s.domains, name)
 }
 
@@ -364,8 +414,10 @@ func (s *State) IsDirect(name string) bool {
 	if name == "" {
 		return false
 	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+
 	return matchesWithParents(s.direct, name)
 }
 
@@ -374,35 +426,45 @@ func (s *State) AddRestricted(domain string) (added bool, err error) {
 	if domain == "" {
 		return false, fmt.Errorf("empty domain")
 	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
 	if _, ok := s.domains[domain]; ok {
 		return false, nil
 	}
+
 	s.domains[domain] = struct{}{}
+
 	return true, s.saveDomains()
 }
 
 func (s *State) RemoveRestricted(domain string) (removed bool, err error) {
 	domain = config.NormalizeDomain(domain)
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
 	if _, ok := s.domains[domain]; !ok {
 		return false, nil
 	}
+
 	delete(s.domains, domain)
+
 	return true, s.saveDomains()
 }
 
 func (s *State) RestrictedList() []string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+
 	return sortedKeys(s.domains)
 }
 
 func (s *State) RestrictedCount() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+
 	return len(s.domains)
 }
 
@@ -412,36 +474,46 @@ func (s *State) AddDirect(domain string) (added bool, err error) {
 	if domain == "" {
 		return false, fmt.Errorf("empty domain")
 	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
 	if _, ok := s.direct[domain]; ok {
 		return false, nil
 	}
+
 	s.direct[domain] = struct{}{}
+
 	return true, s.saveDirect()
 }
 
 // RemoveDirect returns a name to tunnelled answering.
 func (s *State) RemoveDirect(domain string) (removed bool, err error) {
 	domain = config.NormalizeDomain(domain)
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
 	if _, ok := s.direct[domain]; !ok {
 		return false, nil
 	}
+
 	delete(s.direct, domain)
+
 	return true, s.saveDirect()
 }
 
 func (s *State) DirectList() []string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+
 	return sortedKeys(s.direct)
 }
 
 func (s *State) DirectCount() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+
 	return len(s.direct)
 }
 
@@ -455,20 +527,25 @@ func (s *State) ResolveTunnelAddr(domain string) string {
 	if domain == "" {
 		return ""
 	}
+
 	if ip := net.ParseIP(domain); ip != nil {
 		if netutil.IsBlockedTargetIP(ip) || (s.vpsIP != nil && ip.Equal(s.vpsIP)) || (s.vpsIPv6 != nil && ip.Equal(s.vpsIPv6)) {
 			return ""
 		}
+
 		return net.JoinHostPort(domain, "443")
 	}
 
 	// Check cache
 	now := time.Now()
+
 	s.dnsCacheMu.RLock()
+
 	if entry, ok := s.dnsCache[domain]; ok && now.Before(entry.expiresAt) {
 		s.dnsCacheMu.RUnlock()
 		return entry.addr
 	}
+
 	s.dnsCacheMu.RUnlock()
 
 	var ips []net.IP
@@ -482,44 +559,55 @@ func (s *State) ResolveTunnelAddr(domain string) string {
 		if netutil.IsBlockedTargetIP(ip) {
 			continue
 		}
+
 		if s.vpsIP != nil && ip.Equal(s.vpsIP) {
 			continue
 		}
+
 		if s.vpsIPv6 != nil && ip.Equal(s.vpsIPv6) {
 			continue
 		}
+
 		if ip4 := ip.To4(); ip4 != nil {
 			chosenIP = ip4
 			break
 		}
 	}
+
 	if chosenIP == nil {
 		for _, ip := range ips {
 			if netutil.IsBlockedTargetIP(ip) {
 				continue
 			}
+
 			if s.vpsIP != nil && ip.Equal(s.vpsIP) {
 				continue
 			}
+
 			if s.vpsIPv6 != nil && ip.Equal(s.vpsIPv6) {
 				continue
 			}
+
 			chosenIP = ip
+
 			break
 		}
 	}
 
 	if chosenIP != nil {
 		addr := net.JoinHostPort(chosenIP.String(), "443")
+
 		s.dnsCacheMu.Lock()
 		if s.dnsCache == nil {
 			s.dnsCache = make(map[string]dnsCacheEntry)
 		}
+
 		s.dnsCache[domain] = dnsCacheEntry{
 			addr:      addr,
 			expiresAt: now.Add(2 * time.Minute),
 		}
 		s.dnsCacheMu.Unlock()
+
 		return addr
 	}
 
@@ -534,93 +622,117 @@ func (s *State) ResolveTunnelAddrPort(domain, port string) string {
 	if addr == "" {
 		return ""
 	}
+
 	if host, _, err := net.SplitHostPort(addr); err == nil {
 		return net.JoinHostPort(host, port)
 	}
+
 	return ""
 }
 
 func (s *State) AddRestrictedBatch(domains []string) (added int, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
 	changed := false
+
 	for _, d := range domains {
 		d = config.NormalizeDomain(d)
 		if d == "" {
 			continue
 		}
+
 		if _, ok := s.domains[d]; !ok {
 			s.domains[d] = struct{}{}
 			added++
 			changed = true
 		}
 	}
+
 	if !changed {
 		return added, nil
 	}
+
 	return added, s.saveDomains()
 }
 
 func (s *State) RemoveRestrictedBatch(domains []string) (removed int, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
 	changed := false
+
 	for _, d := range domains {
 		d = config.NormalizeDomain(d)
 		if d == "" {
 			continue
 		}
+
 		if _, ok := s.domains[d]; ok {
 			delete(s.domains, d)
+
 			removed++
 			changed = true
 		}
 	}
+
 	if !changed {
 		return removed, nil
 	}
+
 	return removed, s.saveDomains()
 }
 
 func (s *State) AddDirectBatch(domains []string) (added int, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
 	changed := false
+
 	for _, d := range domains {
 		d = config.NormalizeDomain(d)
 		if d == "" {
 			continue
 		}
+
 		if _, ok := s.direct[d]; !ok {
 			s.direct[d] = struct{}{}
 			added++
 			changed = true
 		}
 	}
+
 	if !changed {
 		return added, nil
 	}
+
 	return added, s.saveDirect()
 }
 
 func (s *State) RemoveDirectBatch(domains []string) (removed int, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
 	changed := false
+
 	for _, d := range domains {
 		d = config.NormalizeDomain(d)
 		if d == "" {
 			continue
 		}
+
 		if _, ok := s.direct[d]; ok {
 			delete(s.direct, d)
+
 			removed++
 			changed = true
 		}
 	}
+
 	if !changed {
 		return removed, nil
 	}
+
 	return removed, s.saveDirect()
 }
 
@@ -638,6 +750,7 @@ func (s *State) SetAll(domains, direct []string) error {
 			newDomains[d] = struct{}{}
 		}
 	}
+
 	newDirect := make(map[string]struct{}, len(direct))
 	for _, d := range direct {
 		if d = config.NormalizeDomain(d); d != "" {
@@ -646,20 +759,25 @@ func (s *State) SetAll(domains, direct []string) error {
 	}
 
 	oldDomains, oldDirect := s.domains, s.direct
+
 	s.domains = newDomains
 	if err := s.saveDomains(); err != nil {
 		s.domains = oldDomains
 		return fmt.Errorf("persist domains.txt: %w", err)
 	}
+
 	s.direct = newDirect
 	if err := s.saveDirect(); err != nil {
 		s.direct = oldDirect
+
 		s.domains = oldDomains
 		if saveErr := s.saveDomains(); saveErr != nil {
 			slog.Error("restore rollback of domains.txt failed", "error", saveErr)
 		}
+
 		return fmt.Errorf("persist direct.txt: %w", err)
 	}
+
 	return nil
 }
 
@@ -682,37 +800,46 @@ func (s *State) IPSourcePath() string {
 // New IPs are handed to the PersistIP hook for durable storage when one is
 // installed; they always enter the in-memory cache, so routing picks them
 // up immediately either way.
-func (s *State) GenerateIPs() (added int, failed int, err error) {
+func (s *State) GenerateIPs() (added, failed int, err error) {
 	domains, err := readStateFile(s.ipSourcePath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return 0, 0, nil
 		}
+
 		return 0, 0, err
 	}
 
 	var resolved []net.IP
+
 	for _, d := range domains {
 		ips := s.Resolver(d)
 		if len(ips) == 0 {
 			failed++
+
 			slog.Warn("ip-source: no addresses", "domain", d)
+
 			continue
 		}
+
 		resolved = append(resolved, ips...)
 	}
 
 	var fresh []net.IP
+
 	s.mu.Lock()
 	for _, ip := range resolved {
 		if ip.IsLoopback() {
 			continue
 		}
+
 		key := ip.String()
 		if _, ok := s.allowed[key]; ok {
 			continue
 		}
+
 		s.allowed[key] = struct{}{}
+
 		fresh = append(fresh, ip)
 		added++
 	}
@@ -722,11 +849,13 @@ func (s *State) GenerateIPs() (added int, failed int, err error) {
 		if s.PersistIP == nil {
 			continue
 		}
+
 		if perr := s.PersistIP(ip); perr != nil {
 			slog.Error("ip-source: persisting generated IP failed", "ip", ip.String(), "error", perr)
 			err = perr
 		}
 	}
+
 	return added, failed, err
 }
 
@@ -736,9 +865,12 @@ func (s *State) RunGenerator(ctx context.Context) {
 	if s.ipSourceInterval <= 0 {
 		return
 	}
+
 	ticker := time.NewTicker(s.ipSourceInterval)
 	defer ticker.Stop()
+
 	slog.Info("ip-source: generating allowlist", "interval", s.ipSourceInterval.String(), "source", s.ipSourcePath)
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -749,6 +881,7 @@ func (s *State) RunGenerator(ctx context.Context) {
 				slog.Error("ip-source generation failed", "error", err)
 				continue
 			}
+
 			slog.Info("ip-source: allowlist updated", "added", added, "unresolved", failed)
 		}
 	}
@@ -763,14 +896,17 @@ func readStateFile(path string) ([]string, error) {
 	defer f.Close()
 
 	var out []string
+
 	scanner := bufio.NewScanner(f)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
+
 		out = append(out, line)
 	}
+
 	return out, scanner.Err()
 }
 
@@ -780,6 +916,7 @@ func writeStateFile(path string, list []string) error {
 		sb.WriteString(v)
 		sb.WriteByte('\n')
 	}
+
 	return fileutil.AtomicWrite(path, []byte(sb.String()))
 }
 
@@ -790,6 +927,7 @@ func normalizeDomainSet(list []string) map[string]struct{} {
 			out[d] = struct{}{}
 		}
 	}
+
 	return out
 }
 
@@ -798,6 +936,8 @@ func sortedKeys(m map[string]struct{}) []string {
 	for k := range m {
 		out = append(out, k)
 	}
+
 	sort.Strings(out)
+
 	return out
 }

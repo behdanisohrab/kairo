@@ -9,6 +9,11 @@ import (
 	"crypto/tls"
 	"fmt"
 	"io"
+	"kairo/internal/config"
+	"kairo/internal/database"
+	"kairo/internal/metrics"
+	"kairo/internal/netutil"
+	"kairo/internal/state"
 	"log/slog"
 	"net"
 	"net/http"
@@ -16,12 +21,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"kairo/internal/config"
-	"kairo/internal/database"
-	"kairo/internal/metrics"
-	"kairo/internal/netutil"
-	"kairo/internal/state"
 )
 
 var (
@@ -46,9 +45,11 @@ func currentSNIConfig(cfg *config.Config) config.SNIConfig {
 	if p := liveSNI.Load(); p != nil {
 		return *p
 	}
+
 	if cfg != nil {
 		return cfg.SNI
 	}
+
 	return config.SNIConfig{}
 }
 
@@ -61,11 +62,13 @@ func Start(cfg *config.Config, st *state.State, m *metrics.Metrics, handler http
 	if cfg != nil {
 		Configure(cfg.SNI)
 	}
+
 	ln, err := net.Listen("tcp", cfg.Listen.HTTPS)
 	if err != nil {
 		slog.Error("SNI router listen", "addr", cfg.Listen.HTTPS, "error", err)
 		return
 	}
+
 	slog.Info("starting SNI router", "addr", cfg.Listen.HTTPS)
 
 	var tlsConfig *tls.Config
@@ -75,6 +78,7 @@ func Start(cfg *config.Config, st *state.State, m *metrics.Metrics, handler http
 			MinVersion:     tls.VersionTLS12,
 		}
 	}
+
 	if tlsConfig == nil && cfg.HostBackend == "" {
 		slog.Warn("neither a certificate source nor host_backend is set; DoH/API will not be served", "addr", cfg.Listen.HTTPS)
 	}
@@ -84,6 +88,7 @@ func Start(cfg *config.Config, st *state.State, m *metrics.Metrics, handler http
 		if err != nil {
 			continue
 		}
+
 		go handleConn(cfg, st, m, conn, handler, tlsConfig, db)
 	}
 }
@@ -102,24 +107,29 @@ func handleConn(cfg *config.Config, st *state.State, m *metrics.Metrics, clientC
 		if err != nil {
 			slog.Warn("proxy protocol error", "peer", peerIP, "error", err)
 			recordSNI(m, "proxy_error")
+
 			return
 		}
+
 		if src != nil {
 			peerIP = src
 		}
 	}
 
 	_ = clientConn.SetReadDeadline(time.Now().Add(5 * time.Second))
+
 	hello, peeked, err := peekClientHello(reader)
 	if err != nil {
 		return
 	}
+
 	_ = clientConn.SetReadDeadline(time.Time{})
 
 	sniName := strings.ToLower(strings.TrimSpace(hello.ServerName))
 	if sniName == "" {
 		recordSNI(m, "malformed")
 		writeMalformed(clientConn)
+
 		return
 	}
 
@@ -127,6 +137,7 @@ func handleConn(cfg *config.Config, st *state.State, m *metrics.Metrics, clientC
 	// serve DoH and the API.
 	if cfg.Host != "" && sniName == cfg.Host {
 		recordSNI(m, "host")
+
 		if tlsConfig != nil {
 			serveTLS(cfg, clientConn, reader, peeked, handler, tlsConfig)
 		} else if cfg.HostBackend != "" {
@@ -134,6 +145,7 @@ func handleConn(cfg *config.Config, st *state.State, m *metrics.Metrics, clientC
 		} else {
 			slog.Warn("no handler for host SNI", "sni", sniName)
 		}
+
 		return
 	}
 
@@ -144,6 +156,7 @@ func handleConn(cfg *config.Config, st *state.State, m *metrics.Metrics, clientC
 	} else if !st.IsAllowedIP(peerIP) {
 		recordSNI(m, "rejected")
 		slog.Info("SNI connection rejected: not allowlisted", "peer", peerIP, "sni", sniName)
+
 		return
 	}
 
@@ -151,13 +164,16 @@ func handleConn(cfg *config.Config, st *state.State, m *metrics.Metrics, clientC
 
 	// Resolve the owning account and enforce its data quota before tunneling.
 	var uid *int
+
 	if db != nil && peerIP != nil && !peerIP.IsLoopback() {
 		if id, ok, _ := db.GetUserIDByAllowedIP(peerIP.String()); ok {
 			uid = &id
+
 			usage, limit, err := db.UserUsageAndLimit(id)
 			if err == nil && limit > 0 && usage >= limit {
 				recordSNI(m, "data_limited")
 				slog.Info("SNI connection rejected: data limit exceeded", "peer", peerIP, "sni", sniName, "user_id", id, "usage", usage, "limit", limit)
+
 				return
 			}
 		}
@@ -187,17 +203,21 @@ func readProxyHeader(r *bufio.Reader) (net.IP, error) {
 	if err != nil {
 		return nil, err
 	}
+
 	if !bytes.HasPrefix(head, []byte("PROXY ")) {
 		return nil, nil
 	}
+
 	line, err := r.ReadString('\n')
 	if err != nil {
 		return nil, fmt.Errorf("read PROXY header: %w", err)
 	}
+
 	fields := strings.Fields(strings.TrimSpace(line))
 	if len(fields) < 2 || fields[0] != "PROXY" {
 		return nil, fmt.Errorf("malformed PROXY header")
 	}
+
 	switch fields[1] {
 	case "UNKNOWN":
 		return nil, nil
@@ -205,13 +225,16 @@ func readProxyHeader(r *bufio.Reader) (net.IP, error) {
 	default:
 		return nil, fmt.Errorf("unsupported PROXY protocol %q", fields[1])
 	}
+
 	if len(fields) != 6 {
 		return nil, fmt.Errorf("malformed PROXY header")
 	}
+
 	ip := net.ParseIP(fields[2])
 	if ip == nil {
 		return nil, fmt.Errorf("invalid source IP in PROXY header")
 	}
+
 	return ip, nil
 }
 
@@ -221,7 +244,7 @@ const (
 )
 
 // sendFragmented writes data in chunks with a micro-delay to bypass DPI SNI inspection.
-func sendFragmented(w io.Writer, data []byte, chunkSize int, delayMs int) error {
+func sendFragmented(w io.Writer, data []byte, chunkSize, delayMs int) error {
 	total := len(data)
 	if chunkSize <= 0 || chunkSize >= total {
 		_, err := w.Write(data)
@@ -231,12 +254,14 @@ func sendFragmented(w io.Writer, data []byte, chunkSize int, delayMs int) error 
 	if n := (total + chunkSize - 1) / chunkSize; n > maxFragments {
 		chunkSize = (total + maxFragments - 1) / maxFragments
 	}
+
 	fragments := (total + chunkSize - 1) / chunkSize
 
 	delay := time.Duration(delayMs) * time.Millisecond
 	if delay < 0 {
 		delay = 0
 	}
+
 	if gaps := time.Duration(fragments - 1); gaps > 0 && delay*gaps > maxFragmentBudget {
 		delay = maxFragmentBudget / gaps
 	}
@@ -246,13 +271,16 @@ func sendFragmented(w io.Writer, data []byte, chunkSize int, delayMs int) error 
 		if end > total {
 			end = total
 		}
+
 		if _, err := w.Write(data[offset:end]); err != nil {
 			return err
 		}
+
 		if end < total && delay > 0 {
 			time.Sleep(delay)
 		}
 	}
+
 	return nil
 }
 
@@ -260,11 +288,12 @@ func sendFragmented(w io.Writer, data []byte, chunkSize int, delayMs int) error 
 // already swallowed so the destination still sees the full handshake. src is
 // where the rest of the client's bytes come from; it may buffer more than
 // clientConn exposes, so the raw conn is never read directly.
-func tunnel(clientConn net.Conn, src io.Reader, peeked io.Reader, backendAddr string, cfg *config.Config) (bytesSent int64, bytesReceived int64) {
+func tunnel(clientConn net.Conn, src, peeked io.Reader, backendAddr string, cfg *config.Config) (bytesSent, bytesReceived int64) {
 	if backendAddr == "" {
 		slog.Error("tunnel dial skipped: empty backend address")
 		return 0, 0
 	}
+
 	backend, err := net.DialTimeout("tcp", backendAddr, 5*time.Second)
 	if err != nil {
 		slog.Error("tunnel dial failed", "backend", backendAddr, "error", err)
@@ -276,6 +305,7 @@ func tunnel(clientConn net.Conn, src io.Reader, peeked io.Reader, backendAddr st
 		_ = tc.SetKeepAlive(true)
 		_ = tc.SetKeepAlivePeriod(30 * time.Second)
 	}
+
 	if tc, ok := backend.(*net.TCPConn); ok {
 		_ = tc.SetKeepAlive(true)
 		_ = tc.SetKeepAlivePeriod(30 * time.Second)
@@ -284,16 +314,22 @@ func tunnel(clientConn net.Conn, src io.Reader, peeked io.Reader, backendAddr st
 	sniCfg := currentSNIConfig(cfg)
 
 	var upBytes, downBytes atomic.Int64
+
 	doneUp := make(chan struct{})
 	doneDown := make(chan struct{})
 
 	// Upstream: client -> backend
 	go func() {
 		defer close(doneUp)
+
 		var totalUp int64
+
 		if peeked != nil {
-			var n int64
-			var err error
+			var (
+				n   int64
+				err error
+			)
+
 			if sniCfg.EnableFragmentation && sniCfg.FragmentSize > 0 {
 				data, readErr := io.ReadAll(peeked)
 				if readErr == nil && len(data) > 0 {
@@ -303,24 +339,32 @@ func tunnel(clientConn net.Conn, src io.Reader, peeked io.Reader, backendAddr st
 			} else {
 				n, err = io.Copy(backend, peeked)
 			}
+
 			totalUp += n
 			if err != nil {
 				upBytes.Store(totalUp)
+
 				_ = backend.Close()
 				_ = clientConn.Close()
+
 				return
 			}
 		}
+
 		bufPtr := copyBufPool.Get().(*[]byte)
 		n, err := io.CopyBuffer(backend, src, *bufPtr)
 		copyBufPool.Put(bufPtr)
+
 		totalUp += n
 		upBytes.Store(totalUp)
+
 		if err != nil {
 			_ = backend.Close()
 			_ = clientConn.Close()
+
 			return
 		}
+
 		if tc, ok := backend.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		} else {
@@ -331,10 +375,12 @@ func tunnel(clientConn net.Conn, src io.Reader, peeked io.Reader, backendAddr st
 	// Downstream: backend -> client
 	go func() {
 		defer close(doneDown)
+
 		bufPtr := copyBufPool.Get().(*[]byte)
 		n, _ := io.CopyBuffer(clientConn, backend, *bufPtr)
 		copyBufPool.Put(bufPtr)
 		downBytes.Store(n)
+
 		if tc, ok := clientConn.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		} else {
@@ -352,11 +398,13 @@ func tunnel(clientConn net.Conn, src io.Reader, peeked io.Reader, backendAddr st
 		case <-time.After(5 * time.Second):
 			_ = clientConn.Close()
 			_ = backend.Close()
+
 			<-doneUp
 		}
 	case <-doneUp:
 		for {
 			prevDown := downBytes.Load()
+
 			select {
 			case <-doneDown:
 				return upBytes.Load(), downBytes.Load()
@@ -364,7 +412,9 @@ func tunnel(clientConn net.Conn, src io.Reader, peeked io.Reader, backendAddr st
 				if downBytes.Load() == prevDown {
 					_ = clientConn.Close()
 					_ = backend.Close()
+
 					<-doneDown
+
 					return upBytes.Load(), downBytes.Load()
 				}
 			}
@@ -376,16 +426,18 @@ func tunnel(clientConn net.Conn, src io.Reader, peeked io.Reader, backendAddr st
 
 // serveTLS wraps the already-peeked connection so the TLS layer reads the
 // ClientHello exactly once, then serves one HTTP session over it.
-func serveTLS(cfg *config.Config, clientConn net.Conn, src io.Reader, peeked io.Reader, handler http.Handler, tlsConfig *tls.Config) {
+func serveTLS(cfg *config.Config, clientConn net.Conn, src, peeked io.Reader, handler http.Handler, tlsConfig *tls.Config) {
 	wrap := &bufferedConn{
 		Conn: clientConn,
 		r:    io.MultiReader(peeked, src),
 	}
+
 	tconn := tls.Server(wrap, tlsConfig)
 	if err := tconn.Handshake(); err != nil {
 		slog.Warn("TLS handshake failed", "host", cfg.Host, "error", err)
 		return
 	}
+
 	srv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
@@ -401,10 +453,12 @@ func serveTLS(cfg *config.Config, clientConn net.Conn, src io.Reader, peeked io.
 
 func peekClientHello(reader io.Reader) (*tls.ClientHelloInfo, *bytes.Buffer, error) {
 	peeked := new(bytes.Buffer)
+
 	hello, err := readClientHello(io.TeeReader(reader, peeked))
 	if err != nil {
 		return nil, nil, err
 	}
+
 	return hello, peeked, nil
 }
 
@@ -416,10 +470,12 @@ func readClientHello(reader io.Reader) (*tls.ClientHelloInfo, error) {
 			case ch <- argHello:
 			default:
 			}
+
 			return nil, nil
 		},
 	}
 	err := tls.Server(readOnlyConn{reader: reader}, tlsConfig).Handshake()
+
 	select {
 	case hello := <-ch:
 		return hello, nil
@@ -427,6 +483,7 @@ func readClientHello(reader io.Reader) (*tls.ClientHelloInfo, error) {
 		if err != nil {
 			return nil, err
 		}
+
 		return nil, fmt.Errorf("failed to read ClientHello")
 	}
 }
@@ -466,6 +523,7 @@ type singleConnListener struct {
 func newSingleConnListener(conn net.Conn) *singleConnListener {
 	l := &singleConnListener{closed: make(chan struct{})}
 	l.conn = &trackedConn{Conn: conn, onClose: func() { l.once.Do(func() { close(l.closed) }) }}
+
 	return l
 }
 
@@ -473,9 +531,12 @@ func (l *singleConnListener) Accept() (net.Conn, error) {
 	if l.conn != nil {
 		c := l.conn
 		l.conn = nil
+
 		return c, nil
 	}
+
 	<-l.closed
+
 	return nil, net.ErrClosed
 }
 
@@ -488,6 +549,7 @@ func (l *singleConnListener) Addr() net.Addr {
 	if l.conn != nil {
 		return l.conn.LocalAddr()
 	}
+
 	return dummyAddr{}
 }
 
@@ -503,6 +565,7 @@ func (c *trackedConn) Close() error {
 		c.onClose = nil
 		onClose()
 	}
+
 	return err
 }
 

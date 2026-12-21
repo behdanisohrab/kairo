@@ -10,9 +10,11 @@ func TestNewAPIKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newAPIKey: %v", err)
 	}
+
 	if len(key) != 64 {
 		t.Errorf("key length = %d, want 64 (32 random bytes hex-encoded)", len(key))
 	}
+
 	if strings.ContainsAny(key, "\n \t") {
 		t.Errorf("key contains whitespace: %q", key)
 	}
@@ -21,6 +23,7 @@ func TestNewAPIKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newAPIKey: %v", err)
 	}
+
 	if key == other {
 		t.Errorf("two generated keys are identical; expected random values")
 	}
@@ -36,9 +39,11 @@ func TestGenerateConfigsWritesSecureKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load generated config: %v", err)
 	}
+
 	if len(cfg.APIKey) != 64 {
 		t.Errorf("generated api_key length = %d, want 64", len(cfg.APIKey))
 	}
+
 	if cfg.APIKey == "REPLACE_WITH_A_STRONG_SECRET" {
 		t.Errorf("api_key still the placeholder; expected a generated secret")
 	}

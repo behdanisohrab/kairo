@@ -3,13 +3,12 @@ package database
 import (
 	"bytes"
 	"fmt"
+	"kairo/internal/fileutil"
 	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
-
-	"kairo/internal/fileutil"
 )
 
 const (
@@ -44,12 +43,15 @@ func (db *DB) MigrateLegacyAllowedFile(dataDir string, adminUserID int) (int, er
 	if dataDir == "" {
 		dataDir = "."
 	}
+
 	src := filepath.Join(dataDir, LegacyAllowedFilename)
+
 	raw, err := os.ReadFile(src)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return 0, nil
 		}
+
 		return 0, fmt.Errorf("read legacy %s: %w", LegacyAllowedFilename, err)
 	}
 
@@ -59,13 +61,16 @@ func (db *DB) MigrateLegacyAllowedFile(dataDir string, adminUserID int) (int, er
 	}
 
 	archive := filepath.Join(dataDir, LegacyAllowedArchiveName)
+
 	body := append([]byte(legacyAllowedArchiveHeader), raw...)
 	if !bytes.HasSuffix(body, []byte("\n")) {
 		body = append(body, '\n')
 	}
+
 	if err := fileutil.AtomicWrite(archive, body); err != nil {
 		return imported, fmt.Errorf("write %s: %w", LegacyAllowedArchiveName, err)
 	}
+
 	if err := os.Remove(src); err != nil && !os.IsNotExist(err) {
 		return imported, fmt.Errorf("remove legacy %s: %w", LegacyAllowedFilename, err)
 	}
@@ -75,6 +80,7 @@ func (db *DB) MigrateLegacyAllowedFile(dataDir string, adminUserID int) (int, er
 	} else {
 		slog.Info("legacy allowlist retired", "file", src, "archived_as", archive)
 	}
+
 	return imported, nil
 }
 
@@ -82,32 +88,39 @@ func (db *DB) MigrateLegacyAllowedFile(dataDir string, adminUserID int) (int, er
 // inserts every IP that no user owns yet under adminUserID.
 func (db *DB) importLegacyIPs(raw []byte, adminUserID int) (int, error) {
 	imported := 0
+
 	for _, line := range strings.Split(string(raw), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
+
 		ip := net.ParseIP(line)
 		if ip == nil || ip.IsLoopback() {
 			slog.Warn("legacy allowlist: skipping unusable entry", "entry", line)
 			continue
 		}
+
 		key := ip.String()
 
 		owned, err := db.IsIPAllowlistedAny(key)
 		if err != nil {
 			return imported, fmt.Errorf("check legacy ip %s: %w", key, err)
 		}
+
 		if owned {
 			continue
 		}
+
 		added, err := db.AddUserIPIfAbsent(adminUserID, key)
 		if err != nil {
 			return imported, err
 		}
+
 		if added {
 			imported++
 		}
 	}
+
 	return imported, nil
 }

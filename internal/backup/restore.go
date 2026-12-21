@@ -3,7 +3,6 @@ package backup
 import (
 	"errors"
 	"fmt"
-
 	"kairo/internal/database"
 	"kairo/internal/state"
 )
@@ -49,8 +48,10 @@ func Apply(db *database.DB, st *state.State, b *Bundle, adminPassword string) (*
 		res.Domains = st.RestrictedCount()
 		res.Direct = st.DirectCount()
 	}
+
 	res.Users = counts["users"]
 	res.IPs = counts["user_allowed_ips"]
+
 	return res, nil
 }
 
@@ -60,8 +61,10 @@ func Validate(b *Bundle) error {
 	if b == nil {
 		return errors.New("empty bundle")
 	}
+
 	if b.FormatVersion > FormatVersion {
 		return fmt.Errorf("backup format version %d is newer than supported version %d", b.FormatVersion, FormatVersion)
 	}
+
 	return nil
 }

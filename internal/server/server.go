@@ -6,6 +6,11 @@ package server
 import (
 	"context"
 	"crypto/tls"
+	"kairo/internal/config"
+	"kairo/internal/database"
+	"kairo/internal/metrics"
+	"kairo/internal/resolve"
+	"kairo/internal/state"
 	"log/slog"
 	"net"
 	"net/http"
@@ -16,12 +21,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"golang.org/x/time/rate"
-
-	"kairo/internal/config"
-	"kairo/internal/database"
-	"kairo/internal/metrics"
-	"kairo/internal/resolve"
-	"kairo/internal/state"
 )
 
 type proxyBackendKey struct{}
@@ -76,6 +75,7 @@ func New(cfg *config.Config, st *state.State, version string, m *metrics.Metrics
 				if backendAddr, ok := ctx.Value(proxyBackendKey{}).(string); ok && backendAddr != "" {
 					addr = backendAddr
 				}
+
 				return proxyDialer.DialContext(ctx, network, addr)
 			},
 			MaxIdleConns:          100,
@@ -85,16 +85,20 @@ func New(cfg *config.Config, st *state.State, version string, m *metrics.Metrics
 		},
 	}
 	resolve.Configure(cfg.DNS.FastestRacing, cfg.DNS.ServeStale)
+
 	_ = s.ReloadDNSForwardRules()
+
 	return s
 }
 
 // ReloadDNSForwardRules merges forwarding rules from config.yaml and the database.
 func (s *Server) ReloadDNSForwardRules() error {
 	var rules []database.DNSForwardRule
+
 	if s.cfg != nil {
 		for _, cf := range s.cfg.DNSForwards {
 			pat := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(cf.Pattern, "*.")))
+
 			pat = strings.TrimSpace(strings.TrimSuffix(pat, "."))
 			if pat != "" && len(cf.Nameservers) > 0 {
 				rules = append(rules, database.DNSForwardRule{
@@ -105,15 +109,18 @@ func (s *Server) ReloadDNSForwardRules() error {
 			}
 		}
 	}
+
 	if s.db != nil {
 		dbRules, err := s.db.ListDNSForwardRules()
 		if err == nil {
 			rules = append(rules, dbRules...)
 		}
 	}
+
 	s.forwardRulesMu.Lock()
 	s.forwardRules = rules
 	s.forwardRulesMu.Unlock()
+
 	return nil
 }
 
@@ -133,6 +140,7 @@ func (s *Server) matchDNSForward(domain string) ([]string, bool) {
 			return rule.Nameservers, true
 		}
 	}
+
 	return nil, false
 }
 
@@ -141,6 +149,7 @@ func (s *Server) allowAPI(user *database.User) bool {
 	if user == nil {
 		return s.apiLimiter.Allow()
 	}
+
 	if user.RateLimit == 0 {
 		return true // unlimited
 	}
@@ -148,6 +157,7 @@ func (s *Server) allowAPI(user *database.User) bool {
 	if user.ID == 0 && user.Role == "admin" {
 		return true
 	}
+
 	val, _ := s.userLimiters.LoadOrStore(user.ID, rate.NewLimiter(rate.Limit(user.RateLimit), user.RateLimit*2))
 	limiter := val.(*rate.Limiter)
 	// If admin changed rate_limit, recreate limiter if limit changed
@@ -155,6 +165,7 @@ func (s *Server) allowAPI(user *database.User) bool {
 		limiter = rate.NewLimiter(rate.Limit(user.RateLimit), user.RateLimit*2)
 		s.userLimiters.Store(user.ID, limiter)
 	}
+
 	return limiter.Allow()
 }
 
@@ -162,7 +173,9 @@ func (s *Server) allowAPI(user *database.User) bool {
 func (s *Server) StartDNS(listen string) {
 	udp := &dnsServer{Server: s, Net: "udp"}
 	tcp := &dnsServer{Server: s, Net: "tcp"}
+
 	slog.Info("starting plain DNS", "protocol", "udp", "addr", listen)
+
 	slog.Info("starting plain DNS", "protocol", "tcp", "addr", listen)
 	go func() {
 		if err := udp.ListenAndServe(listen); err != nil {
@@ -183,6 +196,7 @@ func (s *Server) StartDoT() {
 		slog.Warn("DoT disabled: no certificate source configured", "addr", s.cfg.Listen.DoT)
 		return
 	}
+
 	ln, err := tls.Listen("tcp", s.cfg.Listen.DoT, &tls.Config{
 		GetCertificate: s.getCert,
 		MinVersion:     tls.VersionTLS12,
@@ -191,12 +205,15 @@ func (s *Server) StartDoT() {
 		slog.Error("DoT listen", "addr", s.cfg.Listen.DoT, "error", err)
 		return
 	}
+
 	slog.Info("starting DoT", "addr", s.cfg.Listen.DoT)
+
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
 			continue
 		}
+
 		go s.handleDoTConn(conn)
 	}
 }
@@ -209,7 +226,9 @@ func (s *Server) StartHTTP() {
 		slog.Error("HTTP listen", "addr", s.cfg.Listen.HTTP, "error", err)
 		return
 	}
+
 	slog.Info("starting HTTP reverse-proxy backend", "addr", s.cfg.Listen.HTTP)
+
 	srv := &http.Server{
 		Handler:           s.BuildHandler(),
 		ReadHeaderTimeout: 10 * time.Second,
@@ -227,9 +246,12 @@ func (s *Server) StartMetrics() {
 		slog.Error("metrics listen", "addr", s.cfg.Listen.Metrics, "error", err)
 		return
 	}
+
 	slog.Info("starting metrics endpoint", "addr", s.cfg.Listen.Metrics)
+
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", promhttp.HandlerFor(s.Metrics.Reg, promhttp.HandlerOpts{}))
+
 	srv := &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,

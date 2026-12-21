@@ -66,10 +66,12 @@ func Seal(password []byte, b *Bundle) ([]byte, error) {
 	}
 
 	var compressed bytes.Buffer
+
 	zw := gzip.NewWriter(&compressed)
 	if _, err := zw.Write(payload); err != nil {
 		return nil, fmt.Errorf("compress bundle: %w", err)
 	}
+
 	if err := zw.Close(); err != nil {
 		return nil, fmt.Errorf("compress bundle: %w", err)
 	}
@@ -78,6 +80,7 @@ func Seal(password []byte, b *Bundle) ([]byte, error) {
 	if _, err := rand.Read(salt); err != nil {
 		return nil, fmt.Errorf("generate salt: %w", err)
 	}
+
 	nonce := make([]byte, nonceLen)
 	if _, err := rand.Read(nonce); err != nil {
 		return nil, fmt.Errorf("generate nonce: %w", err)
@@ -94,6 +97,7 @@ func Seal(password []byte, b *Bundle) ([]byte, error) {
 	out = append(out, salt...)
 	out = append(out, nonce...)
 	header := out[:headerLen]
+
 	return gcm.Seal(out, nonce, compressed.Bytes(), header), nil
 }
 
@@ -101,7 +105,7 @@ func Seal(password []byte, b *Bundle) ([]byte, error) {
 // and a corrupted file are indistinguishable by design (authenticated
 // encryption); both yield ErrWrongPassword. Supports both v2 and legacy v1
 // .kbk files.
-func Open(password []byte, data []byte) (*Bundle, error) {
+func Open(password, data []byte) (*Bundle, error) {
 	headerLen := len(formatMagic) + saltLen + nonceLen
 	if len(data) < headerLen {
 		return nil, ErrInvalidFormat
@@ -109,6 +113,7 @@ func Open(password []byte, data []byte) (*Bundle, error) {
 
 	magic := data[:len(formatMagic)]
 	isV2 := bytes.Equal(magic, []byte(formatMagic))
+
 	isV1 := bytes.Equal(magic, []byte(legacyFormatMagic))
 	if !isV2 && !isV1 {
 		return nil, ErrInvalidFormat
@@ -119,11 +124,13 @@ func Open(password []byte, data []byte) (*Bundle, error) {
 	ciphertext := data[headerLen:]
 
 	var compressed []byte
+
 	if isV2 {
 		gcm, err := newGCM(deriveKey(password, salt, argonThreads))
 		if err != nil {
 			return nil, err
 		}
+
 		compressed, err = gcm.Open(nil, nonce, ciphertext, data[:headerLen])
 		if err != nil {
 			return nil, ErrWrongPassword
@@ -132,19 +139,23 @@ func Open(password []byte, data []byte) (*Bundle, error) {
 		// Legacy v1 files derived parallelism from runtime.NumCPU() (clamped 1..4)
 		// and passed nil AAD. Try 4 first, then 1..3 for cross-host compatibility.
 		var decrypted []byte
+
 		for _, threads := range []uint8{4, 1, 2, 3} {
 			gcm, err := newGCM(deriveKey(password, salt, threads))
 			if err != nil {
 				return nil, err
 			}
+
 			if pt, err := gcm.Open(nil, nonce, ciphertext, nil); err == nil {
 				decrypted = pt
 				break
 			}
 		}
+
 		if decrypted == nil {
 			return nil, ErrWrongPassword
 		}
+
 		compressed = decrypted
 	}
 
@@ -158,6 +169,7 @@ func Open(password []byte, data []byte) (*Bundle, error) {
 	if err != nil {
 		return nil, fmt.Errorf("decompress bundle: %w", err)
 	}
+
 	if len(payload) > maxDecompressedSize {
 		return nil, fmt.Errorf("decompress bundle: payload exceeds %d bytes limit", maxDecompressedSize)
 	}
@@ -166,6 +178,7 @@ func Open(password []byte, data []byte) (*Bundle, error) {
 	if err := json.Unmarshal(payload, &b); err != nil {
 		return nil, fmt.Errorf("decode bundle: %w", err)
 	}
+
 	return &b, nil
 }
 
@@ -175,9 +188,11 @@ func newGCM(key []byte) (cipher.AEAD, error) {
 	if err != nil {
 		return nil, fmt.Errorf("init cipher: %w", err)
 	}
+
 	gcm, err := cipher.NewGCM(block)
 	if err != nil {
 		return nil, fmt.Errorf("init gcm: %w", err)
 	}
+
 	return gcm, nil
 }

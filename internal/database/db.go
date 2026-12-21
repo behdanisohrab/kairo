@@ -70,6 +70,7 @@ func Open(path string) (*DB, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open database: %w", err)
 	}
+
 	conn.SetMaxOpenConns(1)
 
 	db := &DB{conn: conn}
@@ -83,8 +84,4 @@ func Open(path string) (*DB, error) {
 
 func (db *DB) Close() error {
 	return db.conn.Close()
-}
-
-func (db *DB) migrate() error {
-	return db.Migrate()
 }

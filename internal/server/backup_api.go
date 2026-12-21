@@ -5,17 +5,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"kairo/internal/backup"
+	"kairo/internal/config"
+	"kairo/internal/resolve"
+	"kairo/internal/sni"
 	"log/slog"
 	"net/http"
 	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
-
-	"kairo/internal/backup"
-	"kairo/internal/config"
-	"kairo/internal/resolve"
-	"kairo/internal/sni"
 )
 
 // maxBackupUpload caps .kbk uploads; connection_logs can make backups large,
@@ -36,10 +35,12 @@ func (s *Server) handleBackupCreate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, apiError("invalid json payload"))
 		return
 	}
+
 	if len(req.Password) < minBackupPassword {
 		writeJSON(w, http.StatusBadRequest, apiError(fmt.Sprintf("password must be at least %d characters", minBackupPassword)))
 		return
 	}
+
 	if req.Password != req.PasswordConfirm {
 		writeJSON(w, http.StatusBadRequest, apiError("passwords do not match"))
 		return
@@ -49,6 +50,7 @@ func (s *Server) handleBackupCreate(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		slog.Error("backup capture failed", "error", err)
 		writeJSON(w, http.StatusInternalServerError, apiError("backup capture failed"))
+
 		return
 	}
 
@@ -56,6 +58,7 @@ func (s *Server) handleBackupCreate(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		slog.Error("backup encryption failed", "error", err)
 		writeJSON(w, http.StatusInternalServerError, apiError("backup encryption failed"))
+
 		return
 	}
 
@@ -75,10 +78,12 @@ func (s *Server) readBackupUpload(w http.ResponseWriter, r *http.Request) (*back
 	if err := r.ParseMultipartForm(32 << 20); err != nil {
 		return nil, fmt.Errorf("invalid upload: %w", err)
 	}
+
 	password := r.PostFormValue("password")
 	if password == "" {
 		return nil, errors.New("missing password")
 	}
+
 	file, _, err := r.FormFile("file")
 	if err != nil {
 		return nil, fmt.Errorf("missing backup file: %w", err)
@@ -89,13 +94,16 @@ func (s *Server) readBackupUpload(w http.ResponseWriter, r *http.Request) (*back
 	if err != nil {
 		return nil, fmt.Errorf("read backup file: %w", err)
 	}
+
 	bundle, err := backup.Open([]byte(password), data)
 	if err != nil {
 		return nil, err
 	}
+
 	if err := backup.Validate(bundle); err != nil {
 		return nil, err
 	}
+
 	return bundle, nil
 }
 
@@ -107,6 +115,7 @@ func (s *Server) handleBackupPreview(w http.ResponseWriter, r *http.Request) {
 		writeBackupError(w, err)
 		return
 	}
+
 	summary := backup.Summarize(bundle)
 	summary.Warnings = append(summary.Warnings, backupWarnings(bundle)...)
 	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "summary": summary})
@@ -131,6 +140,7 @@ func (s *Server) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		slog.Error("backup restore failed", "error", err)
 		writeJSON(w, http.StatusInternalServerError, apiError("restore failed: "+err.Error()))
+
 		return
 	}
 
@@ -138,10 +148,13 @@ func (s *Server) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
 	if ips, err := s.db.DistinctAllowedIPs(); err == nil {
 		s.st.SeedAllowed(ips)
 	}
+
 	resolve.FlushCache()
+
 	_ = s.ReloadDNSForwardRules()
 
 	configApplied := false
+
 	if restoreConfigRequested(r) && bundle.ConfigYAML != "" {
 		if err := s.applyBackupSettings(bundle.ConfigYAML); err != nil {
 			slog.Warn("applying backup sni/dns settings failed", "error", err)
@@ -181,6 +194,7 @@ func (s *Server) applyBackupSettings(cfgYAML string) error {
 		} else if sniCfg.FragmentSize > 64 {
 			sniCfg.FragmentSize = 64
 		}
+
 		if sniCfg.FragmentDelayMs < 0 {
 			sniCfg.FragmentDelayMs = 0
 		} else if sniCfg.FragmentDelayMs > 100 {
@@ -200,6 +214,7 @@ func (s *Server) applyBackupSettings(cfgYAML string) error {
 			slog.Warn("persisting restored settings failed", "path", s.cfgPath, "error", err)
 		}
 	}
+
 	return nil
 }
 
@@ -209,9 +224,11 @@ func backupWarnings(b *backup.Bundle) []string {
 	if len(b.Tables["users"]) > 0 {
 		warnings = append(warnings, "session table is not restored; other users must log in again with the restored credentials")
 	}
+
 	if b.ConfigYAML == "" {
 		warnings = append(warnings, "backup contains no config file; local settings are kept")
 	}
+
 	return warnings
 }
 

@@ -43,10 +43,12 @@ func NewDNSCache(maxSize int) *DNSCache {
 	if maxSize <= 0 {
 		maxSize = 20000
 	}
+
 	shardMax := (maxSize + numCacheShards - 1) / numCacheShards
 	if shardMax < 1 {
 		shardMax = 1
 	}
+
 	c := &DNSCache{}
 	for i := range c.shards {
 		c.shards[i] = cacheShard{
@@ -54,6 +56,7 @@ func NewDNSCache(maxSize int) *DNSCache {
 			maxSize: shardMax,
 		}
 	}
+
 	return c
 }
 
@@ -68,20 +71,23 @@ func (c *DNSCache) shardFor(key string) *cacheShard {
 		h ^= uint32(key[i])
 		h *= 16777619
 	}
+
 	return &c.shards[h&(numCacheShards-1)]
 }
 
 // Get returns (reply, hit, isStale). When a fresh entry exists, hit is true.
 // When an expired entry is within the stale window, isStale is true.
-func (c *DNSCache) Get(req *dns.Msg) (resp *dns.Msg, hit bool, isStale bool) {
+func (c *DNSCache) Get(req *dns.Msg) (resp *dns.Msg, hit, isStale bool) {
 	if req == nil || len(req.Question) == 0 {
 		return nil, false, false
 	}
+
 	key := cacheKey(req.Question[0])
 	now := time.Now()
 	sh := c.shardFor(key)
 
 	sh.mu.RLock()
+
 	entry, ok := sh.entries[key]
 	if !ok {
 		sh.mu.RUnlock()
@@ -94,6 +100,7 @@ func (c *DNSCache) Get(req *dns.Msg) (resp *dns.Msg, hit bool, isStale bool) {
 		elapsed := uint32(now.Sub(entry.cachedAt).Seconds())
 		adjustTTL(reply, elapsed, entry.origTTL)
 		sh.mu.RUnlock()
+
 		return reply, true, false
 	}
 
@@ -102,21 +109,25 @@ func (c *DNSCache) Get(req *dns.Msg) (resp *dns.Msg, hit bool, isStale bool) {
 		reply.Id = req.Id
 		adjustTTL(reply, 0, 10) // Short TTL for stale answers
 		sh.mu.RUnlock()
+
 		return reply, false, true
 	}
 
 	sh.mu.RUnlock()
+
 	return nil, false, false
 }
 
 // Put stores a response in the cache with bounded min and max TTL.
-func (c *DNSCache) Put(req *dns.Msg, resp *dns.Msg, minTTL, maxTTL uint32, staleWindow time.Duration) {
+func (c *DNSCache) Put(req, resp *dns.Msg, minTTL, maxTTL uint32, staleWindow time.Duration) {
 	if req == nil || len(req.Question) == 0 || resp == nil {
 		return
 	}
+
 	if resp.Rcode != dns.RcodeSuccess && resp.Rcode != dns.RcodeNameError {
 		return
 	}
+
 	key := cacheKey(req.Question[0])
 	now := time.Now()
 
@@ -126,9 +137,11 @@ func (c *DNSCache) Put(req *dns.Msg, resp *dns.Msg, minTTL, maxTTL uint32, stale
 			ttl = h.Ttl
 		}
 	}
+
 	if ttl < minTTL {
 		ttl = minTTL
 	}
+
 	if maxTTL > 0 && ttl > maxTTL {
 		ttl = maxTTL
 	}
@@ -164,8 +177,10 @@ func (c *DNSCache) Put(req *dns.Msg, resp *dns.Msg, minTTL, maxTTL uint32, stale
 			if toEvict < 1 {
 				toEvict = 1
 			}
+
 			for k := range sh.entries {
 				delete(sh.entries, k)
+
 				toEvict--
 				if toEvict <= 0 {
 					break
@@ -173,6 +188,7 @@ func (c *DNSCache) Put(req *dns.Msg, resp *dns.Msg, minTTL, maxTTL uint32, stale
 			}
 		}
 	}
+
 	sh.entries[key] = entry
 	sh.mu.Unlock()
 }
@@ -190,22 +206,25 @@ func (c *DNSCache) Flush() {
 // Len returns the current number of cached entries across all shards.
 func (c *DNSCache) Len() int {
 	total := 0
+
 	for i := range c.shards {
 		sh := &c.shards[i]
 		sh.mu.RLock()
 		total += len(sh.entries)
 		sh.mu.RUnlock()
 	}
+
 	return total
 }
 
-func adjustTTL(m *dns.Msg, elapsed uint32, defaultTTL uint32) {
+func adjustTTL(m *dns.Msg, elapsed, defaultTTL uint32) {
 	adjust := func(rrs []dns.RR) {
 		for _, rr := range rrs {
 			h := rr.Header()
 			if h == nil {
 				continue
 			}
+
 			if h.Ttl > elapsed {
 				h.Ttl -= elapsed
 			} else {
@@ -258,6 +277,7 @@ func Exchange(req *dns.Msg, upstreams []string) (*dns.Msg, error) {
 	if len(req.Question) > 0 && req.Question[0].Qtype == dns.TypeANY {
 		m := new(dns.Msg)
 		m.SetRcode(req, dns.RcodeRefused)
+
 		return m, nil
 	}
 
@@ -270,8 +290,10 @@ func Exchange(req *dns.Msg, upstreams []string) (*dns.Msg, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
 		defer cancel()
 
-		var resp *dns.Msg
-		var err error
+		var (
+			resp *dns.Msg
+			err  error
+		)
 		if fastestRacing.Load() {
 			resp, err = ExchangeRacing(ctx, req, upstreams)
 		} else {
@@ -282,6 +304,7 @@ func Exchange(req *dns.Msg, upstreams []string) (*dns.Msg, error) {
 				}
 			}
 		}
+
 		if err == nil && resp != nil {
 			globalCache.Put(req, resp, 10, 86400, 60*time.Second)
 			return resp, nil
@@ -302,14 +325,17 @@ func Exchange(req *dns.Msg, upstreams []string) (*dns.Msg, error) {
 	}
 
 	sfKey := cacheKey(req.Question[0]) + "|" + strings.Join(upstreams, ",")
+
 	v, err, _ := exchangeGroup.Do(sfKey, func() (any, error) {
 		return doQuery()
 	})
 	if err != nil {
 		return nil, err
 	}
+
 	reply := v.(*dns.Msg).Copy()
 	reply.Id = req.Id
+
 	return reply, nil
 }
 
@@ -349,12 +375,14 @@ func ExchangeRacing(ctx context.Context, req *dns.Msg, upstreams []string) (*dns
 	}
 
 	var lastErr error
+
 	for i := 0; i < len(upstreams); i++ {
 		select {
 		case r := <-resCh:
 			if r.resp != nil {
 				return r.resp, nil
 			}
+
 			lastErr = r.err
 		case <-raceCtx.Done():
 		}
@@ -363,6 +391,7 @@ func ExchangeRacing(ctx context.Context, req *dns.Msg, upstreams []string) (*dns
 	if lastErr == nil {
 		lastErr = context.DeadlineExceeded
 	}
+
 	return nil, fmt.Errorf("all %d upstreams failed: %w", len(upstreams), lastErr)
 }
 
@@ -372,17 +401,21 @@ func queryUpstreamWithContext(ctx context.Context, req *dns.Msg, upstream string
 		qReq = req.Copy()
 		qReq.SetEdns0(1232, false)
 	}
+
 	resp, _, err := udpClient.ExchangeContext(ctx, qReq, upstream)
 	if err == nil && resp != nil && !resp.Truncated {
 		return resp, nil
 	}
+
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
+
 	resp, _, err = tcpClient.ExchangeContext(ctx, qReq, upstream)
 	if err == nil && resp != nil {
 		return resp, nil
 	}
+
 	return nil, err
 }
 
@@ -398,18 +431,23 @@ func DefaultResolver(upstreams []string) func(domain string) []net.IP {
 			if curr == "" || visited[curr] {
 				break
 			}
+
 			visited[curr] = true
 
-			var out []net.IP
-			var nextCNAME string
+			var (
+				out       []net.IP
+				nextCNAME string
+			)
 
 			for _, qtype := range []uint16{dns.TypeA, dns.TypeAAAA} {
 				req := new(dns.Msg)
 				req.SetQuestion(dns.Fqdn(curr), qtype)
+
 				resp, err := Exchange(req, upstreams)
 				if err != nil {
 					continue
 				}
+
 				for _, rr := range resp.Answer {
 					switch a := rr.(type) {
 					case *dns.A:
@@ -427,11 +465,14 @@ func DefaultResolver(upstreams []string) func(domain string) []net.IP {
 			if len(out) > 0 {
 				return out
 			}
+
 			if nextCNAME == "" {
 				break
 			}
+
 			curr = nextCNAME
 		}
+
 		return nil
 	}
 }

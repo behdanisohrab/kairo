@@ -20,20 +20,25 @@ func TestMigrationsFreshDatabase(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AppliedMigrations: %v", err)
 	}
+
 	if len(applied) < 6 {
 		t.Errorf("expected at least 6 applied migrations, got %d", len(applied))
 	}
+
 	for i, m := range applied {
 		if m.Version != i+1 {
 			t.Errorf("migration at index %d has version %d, want %d", i, m.Version, i+1)
 		}
+
 		if m.Name == "" || m.AppliedAt.IsZero() {
 			t.Errorf("migration %d has incomplete metadata", m.Version)
 		}
 	}
+
 	if err := db.Migrate(); err != nil {
 		t.Fatalf("second Migrate() call failed: %v", err)
 	}
+
 	applied2, err := db.AppliedMigrations()
 	if err != nil || len(applied2) != len(applied) {
 		t.Fatalf("after second migrate: count = %d, want %d", len(applied2), len(applied))
@@ -48,6 +53,7 @@ func TestMigrationsOnLegacyDatabaseWithoutTracking(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sql.Open: %v", err)
 	}
+
 	legacyQueries := []string{
 		`CREATE TABLE users (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -89,6 +95,7 @@ func TestMigrationsOnLegacyDatabaseWithoutTracking(t *testing.T) {
 			t.Fatalf("exec legacy setup: %v", err)
 		}
 	}
+
 	conn.Close()
 
 	db, err := Open(dbPath)
@@ -101,29 +108,37 @@ func TestMigrationsOnLegacyDatabaseWithoutTracking(t *testing.T) {
 	if err != nil || u == nil {
 		t.Fatalf("legacyuser not found: %v", err)
 	}
+
 	if u.IpLimit != 3 {
 		t.Errorf("u.IpLimit = %d, want 3", u.IpLimit)
 	}
+
 	if u.DataLimit != 0 {
 		t.Errorf("u.DataLimit = %d, want 0", u.DataLimit)
 	}
+
 	ips, err := db.ListUserIPs(u.ID)
 	if err != nil || len(ips) != 1 || ips[0].IP != "10.0.0.1" {
 		t.Errorf("ListUserIPs: %+v, err: %v", ips, err)
 	}
+
 	rules, err := db.ListDNSForwardRules()
 	if err != nil {
 		t.Errorf("ListDNSForwardRules: %v", err)
 	}
+
 	_ = rules
+
 	conns, err := db.RecentConnections(10)
 	if err != nil || len(conns) != 1 {
 		t.Errorf("RecentConnections: %+v err=%v", conns, err)
 	}
+
 	applied, err := db.AppliedMigrations()
 	if err != nil {
 		t.Fatalf("AppliedMigrations: %v", err)
 	}
+
 	if len(applied) < 6 {
 		t.Errorf("expected at least 6 applied migrations, got %d", len(applied))
 	}

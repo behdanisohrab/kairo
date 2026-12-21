@@ -20,7 +20,7 @@ type Metrics struct {
 	SNIConnections *prometheus.CounterVec
 
 	// HTTP / API
-	HTTPRequests  *prometheus.CounterVec
+	HTTPRequests   *prometheus.CounterVec
 	APIRateLimited prometheus.Counter
 
 	// State gauges (wired to live counters via gauge functions)

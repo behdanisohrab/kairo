@@ -86,8 +86,8 @@ type IPSource struct {
 type ListenConfig struct {
 	DNS     string `yaml:"dns"`
 	DoT     string `yaml:"dot"`
-	HTTPS   string `yaml:"https"` // the SNI router: DoH, API and the tunnel
-	HTTP    string `yaml:"http"`  // loopback backend for reverse proxies
+	HTTPS   string `yaml:"https"`   // the SNI router: DoH, API and the tunnel
+	HTTP    string `yaml:"http"`    // loopback backend for reverse proxies
 	Metrics string `yaml:"metrics"` // Prometheus endpoint, loopback-only by default
 }
 
@@ -154,24 +154,28 @@ func DefaultConfig() *Config {
 			FastestRacing: true,
 			ServeStale:    true,
 		},
-		WebDir:      "./web/dist",
-		SessionTTL:  24,
+		WebDir:     "./web/dist",
+		SessionTTL: 24,
 	}
 }
 
 // Load reads the YAML config file and complains loudly when it is nonsense.
 func Load(path string) (*Config, error) {
 	cfg := DefaultConfig()
+
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read config: %w", err)
 	}
+
 	if err := yaml.Unmarshal(b, cfg); err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
+
 	if err := NormalizeAndValidate(cfg); err != nil {
 		return nil, err
 	}
+
 	return cfg, nil
 }
 
@@ -184,6 +188,7 @@ func NormalizeAndValidate(cfg *Config) error {
 	cfg.VPSIPv6 = strings.TrimSpace(cfg.VPSIPv6)
 	cfg.IPSource.DomainsFile = strings.TrimSpace(cfg.IPSource.DomainsFile)
 	cfg.AdminURL = strings.TrimSpace(cfg.AdminURL)
+
 	cfg.DoHURL = strings.TrimSpace(cfg.DoHURL)
 	if cfg.IPSource.Interval < 0 {
 		cfg.IPSource.Interval = 0
@@ -192,30 +197,38 @@ func NormalizeAndValidate(cfg *Config) error {
 	if net.ParseIP(cfg.VPSIP) == nil {
 		return fmt.Errorf("invalid vps_ip %q", cfg.VPSIP)
 	}
+
 	if cfg.VPSIPv6 != "" {
 		ip6 := net.ParseIP(cfg.VPSIPv6)
 		if ip6 == nil || ip6.To4() != nil {
 			return fmt.Errorf("invalid vps_ipv6 %q: must be a valid IPv6 address", cfg.VPSIPv6)
 		}
 	}
+
 	if len(cfg.Upstream) == 0 {
 		return fmt.Errorf("upstream_dns must not be empty")
 	}
+
 	if cfg.APIKey == "" {
 		return fmt.Errorf("api_key must not be empty")
 	}
+
 	if cfg.TTL == 0 {
 		cfg.TTL = 300
 	}
+
 	if cfg.Rate.DNS <= 0 {
 		cfg.Rate.DNS = 200
 	}
+
 	if cfg.Rate.DNSBurst <= 0 {
 		cfg.Rate.DNSBurst = 400
 	}
+
 	if cfg.Rate.API <= 0 {
 		cfg.Rate.API = 20
 	}
+
 	if cfg.Rate.APIBurst <= 0 {
 		cfg.Rate.APIBurst = 40
 	}
@@ -227,6 +240,7 @@ func NormalizeAndValidate(cfg *Config) error {
 			return fmt.Errorf("invalid admin_url %q: must be http(s) URL", cfg.AdminURL)
 		}
 	}
+
 	if cfg.DoHURL != "" {
 		u, err := url.Parse(cfg.DoHURL)
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
@@ -237,6 +251,7 @@ func NormalizeAndValidate(cfg *Config) error {
 	if cfg.AdminURL == "" && cfg.Host != "" {
 		cfg.AdminURL = "https://" + cfg.Host + "/"
 	}
+
 	if cfg.DoHURL == "" && cfg.Host != "" {
 		cfg.DoHURL = "https://" + cfg.Host + "/dns-query"
 	}
@@ -245,15 +260,19 @@ func NormalizeAndValidate(cfg *Config) error {
 		if cfg.Host == "" {
 			return fmt.Errorf("acme.email requires host")
 		}
+
 		if cfg.TLS.Cert != "" || cfg.TLS.Key != "" {
 			return fmt.Errorf("configure either acme.email (automatic certificates) or tls.cert/tls.key (static certificates), not both")
 		}
+
 		if cfg.ACME.Storage == "" {
 			cfg.ACME.Storage = filepath.Join(cfg.DataDir, "certs")
 		}
+
 		if cfg.ACME.HTTPListen == "" {
 			cfg.ACME.HTTPListen = ":80"
 		}
+
 		if cfg.ACME.RenewBeforeDays <= 0 {
 			cfg.ACME.RenewBeforeDays = 30
 		}
@@ -262,9 +281,11 @@ func NormalizeAndValidate(cfg *Config) error {
 	if cfg.AdminPassword == "" {
 		cfg.AdminPassword = cfg.APIKey
 	}
+
 	if cfg.WebDir == "" {
 		cfg.WebDir = "./web/dist"
 	}
+
 	if cfg.SessionTTL <= 0 {
 		cfg.SessionTTL = 24
 	}
@@ -273,6 +294,7 @@ func NormalizeAndValidate(cfg *Config) error {
 		if cfg.SNI.FragmentSize <= 0 {
 			cfg.SNI.FragmentSize = 2
 		}
+
 		if cfg.SNI.FragmentDelayMs < 0 {
 			cfg.SNI.FragmentDelayMs = 5
 		}

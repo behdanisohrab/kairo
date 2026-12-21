@@ -14,11 +14,13 @@ import (
 func startMockDNSServer(t *testing.T, delay time.Duration, answerIP string) (addr string, closeFn func()) {
 	t.Helper()
 	addr, _, closeFn = startCountingMockDNSServer(t, delay, answerIP)
+
 	return addr, closeFn
 }
 
 func startCountingMockDNSServer(t *testing.T, delay time.Duration, answerIP string) (addr string, hits *atomic.Int64, closeFn func()) {
 	t.Helper()
+
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("ListenPacket failed: %v", err)
@@ -28,11 +30,14 @@ func startCountingMockDNSServer(t *testing.T, delay time.Duration, answerIP stri
 	server := &dns.Server{PacketConn: pc}
 	server.Handler = dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
 		hits.Add(1)
+
 		if delay > 0 {
 			time.Sleep(delay)
 		}
+
 		m := new(dns.Msg)
 		m.SetReply(r)
+
 		if len(r.Question) > 0 && answerIP != "" {
 			q := r.Question[0]
 			if q.Qtype == dns.TypeA {
@@ -47,6 +52,7 @@ func startCountingMockDNSServer(t *testing.T, delay time.Duration, answerIP stri
 				})
 			}
 		}
+
 		_ = w.WriteMsg(m)
 	})
 
@@ -80,13 +86,16 @@ func TestExchangeRacing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Exchange failed: %v", err)
 	}
+
 	if len(resp.Answer) == 0 {
 		t.Fatalf("expected at least 1 answer record")
 	}
+
 	a, ok := resp.Answer[0].(*dns.A)
 	if !ok || a.A.String() != "93.184.216.35" {
 		t.Errorf("expected answer from fast upstream 93.184.216.35, got %v", resp.Answer[0])
 	}
+
 	if elapsed >= 200*time.Millisecond {
 		t.Errorf("racing took too long (%v), fast upstream should have won immediately", elapsed)
 	}
@@ -99,25 +108,30 @@ func TestExchangeSingleflight(t *testing.T) {
 	defer closeSrv()
 
 	const concurrency = 10
+
 	var wg sync.WaitGroup
 	wg.Add(concurrency)
 
 	for i := 0; i < concurrency; i++ {
 		go func(id uint16) {
 			defer wg.Done()
+
 			req := new(dns.Msg)
 			req.SetQuestion("coalesce.example.com.", dns.TypeA)
 			req.Id = id
+
 			resp, err := Exchange(req, []string{addr})
 			if err != nil {
 				t.Errorf("Exchange(id=%d) failed: %v", id, err)
 				return
 			}
+
 			if resp.Id != id {
 				t.Errorf("response Id = %d, want %d", resp.Id, id)
 			}
 		}(uint16(1000 + i))
 	}
+
 	wg.Wait()
 
 	if got := hits.Load(); got != 1 {
@@ -131,6 +145,7 @@ func TestDNSCacheEvictionPreservesEntries(t *testing.T) {
 	for i := 0; i < 120; i++ {
 		req := new(dns.Msg)
 		req.SetQuestion(fmt.Sprintf("host-%d.example.com.", i), dns.TypeA)
+
 		resp := new(dns.Msg)
 		resp.SetReply(req)
 		resp.Answer = append(resp.Answer, &dns.A{
@@ -185,6 +200,7 @@ func TestServeStaleCache(t *testing.T) {
 	if hit || !isStale || r2 == nil {
 		t.Fatalf("expected stale cache entry, got hit=%v isStale=%v", hit, isStale)
 	}
+
 	if len(r2.Answer) != 1 {
 		t.Fatalf("expected 1 answer in stale reply")
 	}
@@ -198,6 +214,7 @@ func TestRFC8482RefuseANY(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
+
 	if resp.Rcode != dns.RcodeRefused {
 		t.Errorf("expected RcodeRefused for ANY query, got %v", resp.Rcode)
 	}

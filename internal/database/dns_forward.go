@@ -15,29 +15,37 @@ func (db *DB) ListDNSForwardRules() ([]DNSForwardRule, error) {
 	defer rows.Close()
 
 	var out []DNSForwardRule
+
 	for rows.Next() {
-		var r DNSForwardRule
-		var nsStr string
+		var (
+			r     DNSForwardRule
+			nsStr string
+		)
 		if err := rows.Scan(&r.ID, &r.Pattern, &nsStr, &r.Description, &r.CreatedAt); err != nil {
 			return nil, err
 		}
+
 		for _, s := range strings.Split(nsStr, ",") {
 			s = strings.TrimSpace(s)
 			if s != "" {
 				r.Nameservers = append(r.Nameservers, s)
 			}
 		}
+
 		out = append(out, r)
 	}
+
 	return out, rows.Err()
 }
 
 func (db *DB) AddDNSForwardRule(pattern string, nameservers []string, description string) (*DNSForwardRule, error) {
 	pattern = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(pattern, "*.")))
+
 	pattern = strings.TrimSpace(strings.TrimSuffix(pattern, "."))
 	if pattern == "" {
 		return nil, fmt.Errorf("empty pattern")
 	}
+
 	if len(nameservers) == 0 {
 		return nil, fmt.Errorf("at least one nameserver is required")
 	}
@@ -73,26 +81,34 @@ func (db *DB) RemoveDNSForwardRule(id int) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("remove dns forward rule: %w", err)
 	}
+
 	n, err := res.RowsAffected()
+
 	return n > 0, err
 }
 
 func (db *DB) GetDNSForwardRuleByID(id int) (*DNSForwardRule, error) {
-	var r DNSForwardRule
-	var nsStr string
+	var (
+		r     DNSForwardRule
+		nsStr string
+	)
+
 	err := db.conn.QueryRow(`SELECT id, pattern, nameservers, description, created_at FROM dns_forward_rules WHERE id = ?`, id).
 		Scan(&r.ID, &r.Pattern, &nsStr, &r.Description, &r.CreatedAt)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
+
 	if err != nil {
 		return nil, err
 	}
+
 	for _, s := range strings.Split(nsStr, ",") {
 		s = strings.TrimSpace(s)
 		if s != "" {
 			r.Nameservers = append(r.Nameservers, s)
 		}
 	}
+
 	return &r, nil
 }

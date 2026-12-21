@@ -2,11 +2,10 @@ package server
 
 import (
 	"encoding/json"
+	"kairo/internal/database"
 	"log/slog"
 	"net/http"
 	"time"
-
-	"kairo/internal/database"
 )
 
 // dummyPasswordHash is a valid bcrypt (cost 10) hash compared against when a
@@ -26,6 +25,7 @@ func isSecureRequest(r *http.Request) bool {
 	if r.TLS != nil {
 		return true
 	}
+
 	if r.Header.Get("X-Forwarded-Proto") == "https" {
 		return true
 	}
@@ -47,7 +47,9 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, apiError("method not allowed"))
 		return
 	}
+
 	r.Body = http.MaxBytesReader(w, r.Body, 2048)
+
 	var req struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
@@ -56,6 +58,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, apiError("invalid request body"))
 		return
 	}
+
 	if len(req.Username) > 64 || len(req.Password) > 128 {
 		writeJSON(w, http.StatusBadRequest, apiError("invalid credentials"))
 		return
@@ -65,21 +68,27 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		slog.Error("login query", "error", err)
 		writeJSON(w, http.StatusInternalServerError, apiError("internal error"))
+
 		return
 	}
+
 	if user == nil {
 		// Run bcrypt against a dummy hash so unknown usernames take the same
 		// time as wrong passwords.
 		_ = database.CheckPassword(dummyPasswordHash, req.Password)
+
 		writeJSON(w, http.StatusUnauthorized, apiError("invalid credentials"))
+
 		return
 	}
+
 	if !database.CheckPassword(user.PasswordHash, req.Password) {
 		writeJSON(w, http.StatusUnauthorized, apiError("invalid credentials"))
 		return
 	}
 
 	ip := s.clientIP(r)
+
 	ipStr := ""
 	if ip != nil {
 		ipStr = ip.String()
@@ -89,6 +98,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		slog.Error("create session", "error", err)
 		writeJSON(w, http.StatusInternalServerError, apiError("internal error"))
+
 		return
 	}
 
