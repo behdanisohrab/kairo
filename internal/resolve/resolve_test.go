@@ -106,8 +106,8 @@ func TestExchangeSingleflight(t *testing.T) {
 		go func(id uint16) {
 			defer wg.Done()
 			req := new(dns.Msg)
-			req.Id = id
 			req.SetQuestion("coalesce.example.com.", dns.TypeA)
+			req.Id = id
 			resp, err := Exchange(req, []string{addr})
 			if err != nil {
 				t.Errorf("Exchange(id=%d) failed: %v", id, err)
